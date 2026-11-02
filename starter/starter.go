@@ -84,21 +84,12 @@ func (s *startBasis) registerTaskPhase(ctx context.Context) (essential *utils.Se
 	waitRequest := WaitForTaskRegister(ctx, s.Env, s.MapperEntity.RouterUUID)
 	select {
 	case <-ctx.Done():
-		s.Log.WithField("latency", time.Since(s.ServiceStart)).Info("Task register timed out")
-		essential = utils.CreationErr(fmt.Errorf("service startup timed out"))
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(10)*time.Second)
-			defer cancel()
-			select {
-			case <-ctx.Done():
-				return
-			case taskArn := <-waitRequest.ResponseCh:
-				taskId := strings.Split(taskArn, "/")[2]
-				log.WithField(config.TaskIdKey, taskId).Warn("Task registered after context is done")
-				service.StopTaskForcibly(context.Background(), taskId, mapper.TaskStartupFailure)
-				return
-			}
-		}()
+		reason := "service startup timed out"
+		if lastError := waitRequest.LastError(); lastError != "" {
+			reason = fmt.Sprintf("%s: %s", reason, lastError)
+		}
+		s.Log.WithFields(log.Fields{"latency": time.Since(s.ServiceStart), "reason": reason}).Info("Task register timed out")
+		essential = utils.CreationErr(fmt.Errorf("%s", reason))
 		return
 	case essentialReason := <-waitRequest.EssentialErrCh:
 		s.Log.WithField("latency", time.Since(s.ServiceStart)).WithError(essentialReason).Info("Failed to register task, stopping service...")
@@ -107,10 +98,14 @@ func (s *startBasis) registerTaskPhase(ctx context.Context) (essential *utils.Se
 	case nonEssential = <-waitRequest.NonEssentialErrCh:
 		s.Log.WithField("latency", time.Since(s.ServiceStart)).WithError(nonEssential).Warn("Failed to register task, restarting...")
 		return
-	case taskArn := <-waitRequest.ResponseCh:
-		taskId := strings.Split(taskArn, "/")[2]
+	case result := <-waitRequest.ResponseCh:
+		taskId := strings.Split(result.TaskArn, "/")[2]
 
-		s.Log = s.Log.WithField(config.TaskIdKey, taskId)
+		s.Log = s.Log.WithFields(log.Fields{
+			config.TaskIdKey:   taskId,
+			"subnetId":         result.SubnetId,
+			"availabilityZone": result.AvailabilityZone,
+		})
 		s.MapperEntity.TaskId = taskId
 
 		s.Log.WithField("latency", time.Since(s.ServiceStart)).Debug("task registered")

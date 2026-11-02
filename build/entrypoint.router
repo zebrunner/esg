@@ -174,9 +174,6 @@ fi
 if [ ! -z ${SECURITY_GROUPS} ]; then
   CMD_ARGS="${CMD_ARGS} -security-groups=${SECURITY_GROUPS}"
 fi
-if [ ! -z ${SUBNET} ]; then
-  CMD_ARGS="${CMD_ARGS} -subnet=${SUBNET}"
-fi
 if [ ! -z ${ROOT_CA_CERT} ]; then
   CMD_ARGS="${CMD_ARGS} -root-ca-cert=${ROOT_CA_CERT}"
 fi

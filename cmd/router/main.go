@@ -21,7 +21,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/cachemaps/definitionmap"
 	"github.com/zebrunner/esg/cachemaps/mapper"
-	"github.com/zebrunner/esg/cachemaps/resourcesToAllocate"
 	"github.com/zebrunner/esg/config"
 	"github.com/zebrunner/esg/definitions"
 	"github.com/zebrunner/esg/environment"
@@ -316,7 +315,6 @@ func main() {
 		utils.ExitWithError(err, "Failed to init redis connection", log.NewEntry(log.StandardLogger()))
 	}
 	mapper.InitMapperWorkers()
-	resourcesToAllocate.InitResourceWorker()
 
 	err = InitClusterInfo(initCtx)
 	if err != nil {
@@ -333,6 +331,7 @@ func startRouter() {
 	// init all starter workers
 	starter.InitInstanceWorker()
 	starter.InitWaitWorker()
+	starter.InitPlacementWaiter()
 
 	// create sigterm listener chan
 	quit := make(chan os.Signal, 1)

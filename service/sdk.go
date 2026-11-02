@@ -18,6 +18,21 @@ import (
 func GetCapacityProviderTasks(ctx context.Context, svc *ecs.Client, capacityProviderName string) ([]ecsTypes.Task, error) {
 	tasks := []ecsTypes.Task{}
 
+	ciArns, err := ListContainerInstances(ctx, svc)
+	if err != nil {
+		return nil, err
+	}
+
+	containerInstances, err := DescribeActiveContainerInstancesOfCapacityProvider(ctx, ciArns, svc, capacityProviderName)
+	if err != nil {
+		return nil, err
+	}
+
+	containerInstanceArns := make(map[string]struct{}, len(containerInstances))
+	for _, containerInstance := range containerInstances {
+		containerInstanceArns[aws.ToString(containerInstance.ContainerInstanceArn)] = struct{}{}
+	}
+
 	paginator := ecs.NewListTasksPaginator(svc, &ecs.ListTasksInput{
 		Cluster: aws.String(config.Conf.AwsCluster),
 	})
@@ -43,7 +58,8 @@ func GetCapacityProviderTasks(ctx context.Context, svc *ecs.Client, capacityProv
 		}
 
 		for _, task := range describeTasksResult.Tasks {
-			if task.CapacityProviderName != nil && *task.CapacityProviderName == capacityProviderName {
+			_, onCapacityProviderInstance := containerInstanceArns[aws.ToString(task.ContainerInstanceArn)]
+			if aws.ToString(task.CapacityProviderName) == capacityProviderName || onCapacityProviderInstance {
 				tasks = append(tasks, task)
 			}
 		}
