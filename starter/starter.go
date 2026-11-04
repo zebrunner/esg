@@ -81,7 +81,7 @@ func (s *startBasis) appendPhase(p phase) *startBasis {
 
 func (s *startBasis) registerTaskPhase(ctx context.Context) (essential *utils.SeleniumError, nonEssential error) {
 	s.Log.Debug("task registering")
-	waitRequest := WaitForTaskRegister(ctx, s.Env, s.MapperEntity.RouterUUID)
+	waitRequest := WaitForTaskRegister(ctx, s.Env, s.MapperEntity.RouterUUID, s.ServiceStart)
 	select {
 	case <-ctx.Done():
 		reason := "service startup timed out"

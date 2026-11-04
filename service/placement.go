@@ -61,8 +61,8 @@ type PlacementRequest struct {
 	SecurityGroups []string
 	ResultCh       chan PlacementResult
 	ErrCh          chan error
+	CreatedAt      time.Time
 
-	createdAt        time.Time
 	nextAttempt      time.Time
 	lastError        atomic.Value
 	clientErrorCode  string
@@ -158,7 +158,9 @@ func StartPlacement(ctx context.Context) {
 }
 
 func Enqueue(request *PlacementRequest) {
-	request.createdAt = time.Now()
+	if request.CreatedAt.IsZero() {
+		request.CreatedAt = time.Now()
+	}
 
 	expiration := config.Conf.ServiceStartupTimeout
 	if deadline, ok := request.Ctx.Deadline(); ok {
@@ -214,7 +216,7 @@ func (p *placer) place(ctx context.Context) {
 	}
 
 	sort.Slice(pending, func(i, j int) bool {
-		return pending[i].createdAt.Before(pending[j].createdAt)
+		return pending[i].CreatedAt.Before(pending[j].CreatedAt)
 	})
 
 	if err := p.refreshInstances(ctx); err != nil {
@@ -230,7 +232,7 @@ func (p *placer) place(ctx context.Context) {
 			break
 		}
 
-		instance, unhealthy, detail := p.pickInstance(request.Resources)
+		instance, unhealthy, detail := p.pickInstance(request)
 		if instance == nil {
 			request.setLastError(detail)
 			continue
@@ -338,10 +340,11 @@ func (p *placer) invalidateInstances() {
 	p.mutex.Unlock()
 }
 
-func (p *placer) pickInstance(resources *resourcesToAllocate.ResourcesToAllocate) (*placementInstance, bool, string) {
+func (p *placer) pickInstance(request *PlacementRequest) (*placementInstance, bool, string) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
+	resources := request.Resources
 	var candidates []*placementInstance
 	var bestUnhealthy *placementInstance
 	for _, instance := range p.instances[resources.CapacityProvider] {
@@ -352,6 +355,7 @@ func (p *placer) pickInstance(resources *resourcesToAllocate.ResourcesToAllocate
 		if marker, ok := p.eniFull[instance.arn]; ok && instance.taskCount >= marker.taskCount {
 			continue
 		}
+
 
 		if p.isSubnetUnhealthy(instance.subnetId) {
 			if betterFit(instance, bestUnhealthy) {

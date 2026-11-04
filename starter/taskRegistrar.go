@@ -3,6 +3,7 @@ package starter
 import (
 	"context"
 	"fmt"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/config"
@@ -24,7 +25,7 @@ func (r *registerWaitRequest) LastError() string {
 	return r.placement.LastError()
 }
 
-func WaitForTaskRegister(ctx context.Context, env *environment.ExecutionEnvironment, routerUUID string) *registerWaitRequest {
+func WaitForTaskRegister(ctx context.Context, env *environment.ExecutionEnvironment, routerUUID string, createdAt time.Time) *registerWaitRequest {
 	waitReq := &registerWaitRequest{
 		NonEssentialErrCh: make(chan error),
 		EssentialErrCh:    make(chan error, 1),
@@ -48,6 +49,7 @@ func WaitForTaskRegister(ctx context.Context, env *environment.ExecutionEnvironm
 		SecurityGroups: []string(config.Conf.SecurityGroups),
 		ResultCh:       waitReq.ResponseCh,
 		ErrCh:          waitReq.EssentialErrCh,
+		CreatedAt:      createdAt,
 	}
 	service.Enqueue(waitReq.placement)
 
