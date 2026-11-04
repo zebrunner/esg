@@ -421,7 +421,6 @@ func main() {
 	workerCtx, cancel := context.WithCancel(context.Background())
 
 	service.StartScalers(workerCtx, scalersMap)
-	service.StartPlacement(workerCtx)
 
 	go func() {
 		exit := make(chan os.Signal, 1)

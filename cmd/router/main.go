@@ -331,7 +331,10 @@ func startRouter() {
 	// init all starter workers
 	starter.InitInstanceWorker()
 	starter.InitWaitWorker()
-	starter.InitPlacementWaiter()
+
+	placementCtx, cancelPlacement := context.WithCancel(context.Background())
+	defer cancelPlacement()
+	service.StartPlacement(placementCtx)
 
 	// create sigterm listener chan
 	quit := make(chan os.Signal, 1)

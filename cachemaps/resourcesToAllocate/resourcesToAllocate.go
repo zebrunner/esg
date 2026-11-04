@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/zebrunner/esg/cachemaps"
 	"github.com/zebrunner/esg/config"
 )
@@ -16,13 +15,6 @@ type ResourcesToAllocate struct {
 	Cpu              int64
 	Memory           int64
 	CapacityProvider string
-
-	Family         string
-	Overrides      []ecsTypes.ContainerOverride
-	Tags           []ecsTypes.Tag
-	SecurityGroups []string
-	CreatedAt      time.Time
-	Deadline       time.Time
 }
 
 func (rsa *ResourcesToAllocate) generateRedisId() string {
@@ -45,22 +37,6 @@ func GetEntitiesOfCapacityProvider(capacityProvider string) ([]*ResourcesToAlloc
 	return resourcesOfCapacityProvider, nil
 }
 
-func GetPlacementRequests() ([]*ResourcesToAllocate, error) {
-	resources, err := getAllEntities()
-	if err != nil {
-		return nil, err
-	}
-
-	requests := make([]*ResourcesToAllocate, 0)
-	for _, resource := range resources {
-		if resource != nil && resource.Family != "" {
-			requests = append(requests, resource)
-		}
-	}
-
-	return requests, nil
-}
-
 func getAllEntities() ([]*ResourcesToAllocate, error) {
 	keys, err := cachemaps.GetKeys(cachemaps.UNALLOCATED_RESOURCES)
 	if err != nil {
@@ -74,23 +50,22 @@ func getAllEntities() ([]*ResourcesToAllocate, error) {
 	return cachemaps.FindAll[*ResourcesToAllocate](config.RedisCluster.Pipeline(), keys)
 }
 
-func AddPlacementRequest(request *ResourcesToAllocate) error {
-	data, err := json.Marshal(request)
+func AddEntity(resources *ResourcesToAllocate, expiration time.Duration) error {
+	data, err := json.Marshal(resources)
 	if err != nil {
 		return err
 	}
 
-	key := request.generateRedisId()
+	key := resources.generateRedisId()
 	rdbPipe := config.RedisCluster.Pipeline()
-	rdbPipe.Del(context.Background(), placementStatusKey(request.RouterUUID))
-	rdbPipe.Set(context.Background(), key, data, 0)
+	rdbPipe.Set(context.Background(), key, data, expiration)
 	rdbPipe.SAdd(context.Background(), cachemaps.UNALLOCATED_RESOURCES.String(), key)
 	_, err = rdbPipe.Exec(context.Background())
 	return err
 }
 
-func DeletePlacementRequest(request *ResourcesToAllocate) error {
-	key := request.generateRedisId()
+func RemoveEntity(resources *ResourcesToAllocate) error {
+	key := resources.generateRedisId()
 	rdbPipe := config.RedisCluster.Pipeline()
 	rdbPipe.Del(context.Background(), key)
 	rdbPipe.SRem(context.Background(), cachemaps.UNALLOCATED_RESOURCES.String(), key)

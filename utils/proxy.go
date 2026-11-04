@@ -1,9 +1,9 @@
 package utils
 
 import (
+	"errors"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -23,12 +23,8 @@ func (t *RetryingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if err == nil {
 			return resp, nil
 		}
-		if nerr, ok := err.(net.Error); ok && (nerr.Timeout() || nerr.Temporary()) {
-			log.WithError(err).Warnf("Retrying proxy request (attempt %d/%d)", i+1, t.Retries)
-			time.Sleep(t.Delay)
-			continue
-		}
-		if strings.Contains(err.Error(), "connection refused") || strings.Contains(err.Error(), "EOF") {
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op == "dial" {
 			log.WithError(err).Warnf("Retrying proxy request (attempt %d/%d)", i+1, t.Retries)
 			time.Sleep(t.Delay)
 			continue

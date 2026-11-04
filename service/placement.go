@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/rand"
 	"regexp"
 	"sort"
 	"strings"
@@ -13,10 +15,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
+	"github.com/aws/smithy-go"
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/cachemaps/mapper"
 	"github.com/zebrunner/esg/cachemaps/resourcesToAllocate"
 	"github.com/zebrunner/esg/config"
+	"github.com/zebrunner/esg/utils"
 )
 
 const (
@@ -24,13 +28,61 @@ const (
 	trackingInterval        = 5 * time.Second
 	instanceSnapshotTTL     = 3 * time.Second
 	maxConcurrentStartTasks = 10
+	placementCandidates     = 3
 	subnetFailureThreshold  = 3
 	subnetUnhealthyCooldown = 5 * time.Minute
 	trackedTaskTimeout      = 10 * time.Minute
+	eniFullTimeout          = 60 * time.Second
+	retryDelay              = 2 * time.Second
+	retryJitter             = 3 * time.Second
+	throttleDelay           = 5 * time.Second
+	throttleJitter          = 5 * time.Second
+	clientErrorThreshold    = 3
+	entityExpirationMargin  = time.Minute
 	waitingForCapacity      = "waiting for capacity"
 )
 
 var networkErrorPattern = regexp.MustCompile(`(?i)\beni\b|network interface|subnet|insufficientfreeaddresses|ip address`)
+
+var taskPlacer *placer
+
+type PlacementResult struct {
+	TaskArn          string
+	SubnetId         string
+	AvailabilityZone string
+}
+
+type PlacementRequest struct {
+	Ctx            context.Context
+	Resources      *resourcesToAllocate.ResourcesToAllocate
+	Family         string
+	Overrides      []ecsTypes.ContainerOverride
+	Tags           []ecsTypes.Tag
+	SecurityGroups []string
+	ResultCh       chan PlacementResult
+	ErrCh          chan error
+
+	createdAt        time.Time
+	nextAttempt      time.Time
+	lastError        atomic.Value
+	clientErrorCode  string
+	clientErrorCount int
+	unhealthyLogged  bool
+}
+
+func (r *PlacementRequest) LastError() string {
+	lastError, _ := r.lastError.Load().(string)
+	return lastError
+}
+
+func (r *PlacementRequest) setLastError(lastError string) bool {
+	previous, _ := r.lastError.Swap(lastError).(string)
+	return previous != lastError
+}
+
+func (r *PlacementRequest) retryAfter(delay, jitter time.Duration) {
+	r.nextAttempt = time.Now().Add(delay + time.Duration(rand.Int63n(int64(jitter))))
+}
 
 type placementInstance struct {
 	arn              string
@@ -40,6 +92,11 @@ type placementInstance struct {
 	cpu              int64
 	memory           int64
 	taskCount        int32
+}
+
+type eniMarker struct {
+	taskCount int32
+	at        time.Time
 }
 
 type subnetHealth struct {
@@ -61,22 +118,22 @@ type placer struct {
 	instances  map[string][]*placementInstance
 	snapshotAt time.Time
 
-	mutex      sync.Mutex
-	eniFull    map[string]int32
-	subnets    map[string]*subnetHealth
-	tracked    map[string]trackedTask
-	lastErrors map[string]string
+	mutex   sync.Mutex
+	queue   map[string]*PlacementRequest
+	eniFull map[string]eniMarker
+	subnets map[string]*subnetHealth
+	tracked map[string]trackedTask
 
 	throttled atomic.Bool
 }
 
 func StartPlacement(ctx context.Context) {
-	p := &placer{
-		svc:        ecs.NewFromConfig(AwsCfg),
-		eniFull:    make(map[string]int32),
-		subnets:    make(map[string]*subnetHealth),
-		tracked:    make(map[string]trackedTask),
-		lastErrors: make(map[string]string),
+	taskPlacer = &placer{
+		svc:     ecs.NewFromConfig(AwsCfg),
+		queue:   make(map[string]*PlacementRequest),
+		eniFull: make(map[string]eniMarker),
+		subnets: make(map[string]*subnetHealth),
+		tracked: make(map[string]trackedTask),
 	}
 
 	go func() {
@@ -90,9 +147,9 @@ func StartPlacement(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-trackingTicker.C:
-				p.checkTrackedTasks(ctx)
+				taskPlacer.checkTrackedTasks(ctx)
 			case <-placementTicker.C:
-				p.place(ctx)
+				taskPlacer.place(ctx)
 			}
 		}
 	}()
@@ -100,42 +157,64 @@ func StartPlacement(ctx context.Context) {
 	log.Info("Started task placement")
 }
 
-func (p *placer) place(ctx context.Context) {
-	requests, err := resourcesToAllocate.GetPlacementRequests()
-	if err != nil {
-		log.WithError(err).Error("Placement: failed to get placement requests")
-		return
+func Enqueue(request *PlacementRequest) {
+	request.createdAt = time.Now()
+
+	expiration := config.Conf.ServiceStartupTimeout
+	if deadline, ok := request.Ctx.Deadline(); ok {
+		expiration = time.Until(deadline)
 	}
 
-	now := time.Now()
-	pending := make([]*resourcesToAllocate.ResourcesToAllocate, 0, len(requests))
-	pendingIds := make(map[string]struct{}, len(requests))
-	for _, request := range requests {
-		if now.After(request.Deadline) {
-			log.WithField(config.RouterUUID, request.RouterUUID).Debug("Placement: dropping expired request")
-			if err := resourcesToAllocate.DeletePlacementRequest(request); err != nil {
-				log.WithError(err).WithField(config.RouterUUID, request.RouterUUID).Error("Placement: failed to delete expired request")
-			}
-			continue
-		}
-		pending = append(pending, request)
-		pendingIds[requestId(request)] = struct{}{}
+	if err := resourcesToAllocate.AddEntity(request.Resources, expiration+entityExpirationMargin); err != nil {
+		log.WithError(err).WithField(config.RouterUUID, request.Resources.RouterUUID).Error("Placement: failed to add allocation resources to cache")
 	}
+
+	taskPlacer.mutex.Lock()
+	taskPlacer.queue[request.Resources.RouterUUID] = request
+	taskPlacer.mutex.Unlock()
+}
+
+func (p *placer) dequeue(request *PlacementRequest) {
+	p.mutex.Lock()
+	if p.queue[request.Resources.RouterUUID] == request {
+		delete(p.queue, request.Resources.RouterUUID)
+	}
+	p.mutex.Unlock()
+
+	if err := resourcesToAllocate.RemoveEntity(request.Resources); err != nil {
+		log.WithError(err).WithField(config.RouterUUID, request.Resources.RouterUUID).Error("Placement: failed to remove allocation resources from cache")
+	}
+}
+
+func (p *placer) place(ctx context.Context) {
+	now := time.Now()
+	pending := make([]*PlacementRequest, 0)
+	dropped := make([]*PlacementRequest, 0)
 
 	p.mutex.Lock()
-	for id := range p.lastErrors {
-		if _, ok := pendingIds[id]; !ok {
-			delete(p.lastErrors, id)
+	for _, request := range p.queue {
+		switch {
+		case request.Ctx.Err() != nil:
+			dropped = append(dropped, request)
+		case now.Before(request.nextAttempt):
+		default:
+			pending = append(pending, request)
 		}
 	}
 	p.mutex.Unlock()
+
+	for _, request := range dropped {
+		log.WithFields(log.Fields{config.RouterUUID: request.Resources.RouterUUID, "lastError": request.LastError()}).
+			Info("Placement: request dropped, register stopped waiting")
+		p.dequeue(request)
+	}
 
 	if len(pending) == 0 {
 		return
 	}
 
 	sort.Slice(pending, func(i, j int) bool {
-		return pending[i].CreatedAt.Before(pending[j].CreatedAt)
+		return pending[i].createdAt.Before(pending[j].createdAt)
 	})
 
 	if err := p.refreshInstances(ctx); err != nil {
@@ -151,19 +230,28 @@ func (p *placer) place(ctx context.Context) {
 			break
 		}
 
-		instance, lastError := p.pickInstance(request)
+		instance, unhealthy, detail := p.pickInstance(request.Resources)
 		if instance == nil {
-			p.setLastError(request, lastError)
+			request.setLastError(detail)
 			continue
 		}
 
-		instance.cpu -= request.Cpu
-		instance.memory -= request.Memory
+		if unhealthy && !request.unhealthyLogged {
+			request.unhealthyLogged = true
+			log.WithFields(log.Fields{
+				config.RouterUUID:  request.Resources.RouterUUID,
+				"subnetId":         instance.subnetId,
+				"availabilityZone": instance.availabilityZone,
+			}).Errorf("Placement: all candidate subnets are unhealthy (%s); placing anyway, check AWS Health and free IPs of the subnets", detail)
+		}
+
+		instance.cpu -= request.Resources.Cpu
+		instance.memory -= request.Resources.Memory
 		instance.taskCount++
 
 		sem <- struct{}{}
 		wg.Add(1)
-		go func(request *resourcesToAllocate.ResourcesToAllocate, instance placementInstance) {
+		go func(request *PlacementRequest, instance placementInstance) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			p.startTask(ctx, request, instance)
@@ -232,8 +320,8 @@ func (p *placer) refreshInstances(ctx context.Context) error {
 	}
 
 	p.mutex.Lock()
-	for arn, count := range p.eniFull {
-		if current, ok := taskCounts[arn]; !ok || current < count {
+	for arn, marker := range p.eniFull {
+		if current, ok := taskCounts[arn]; !ok || current < marker.taskCount || time.Since(marker.at) > eniFullTimeout {
 			delete(p.eniFull, arn)
 		}
 	}
@@ -250,17 +338,18 @@ func (p *placer) invalidateInstances() {
 	p.mutex.Unlock()
 }
 
-func (p *placer) pickInstance(request *resourcesToAllocate.ResourcesToAllocate) (*placementInstance, string) {
+func (p *placer) pickInstance(resources *resourcesToAllocate.ResourcesToAllocate) (*placementInstance, bool, string) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
-	var best, bestUnhealthy *placementInstance
-	for _, instance := range p.instances[request.CapacityProvider] {
-		if instance.cpu < request.Cpu || instance.memory < request.Memory {
+	var candidates []*placementInstance
+	var bestUnhealthy *placementInstance
+	for _, instance := range p.instances[resources.CapacityProvider] {
+		if instance.cpu < resources.Cpu || instance.memory < resources.Memory {
 			continue
 		}
 
-		if count, ok := p.eniFull[instance.arn]; ok && instance.taskCount >= count {
+		if marker, ok := p.eniFull[instance.arn]; ok && instance.taskCount >= marker.taskCount {
 			continue
 		}
 
@@ -271,22 +360,18 @@ func (p *placer) pickInstance(request *resourcesToAllocate.ResourcesToAllocate) 
 			continue
 		}
 
-		if betterFit(instance, best) {
-			best = instance
-		}
+		candidates = append(candidates, instance)
 	}
 
-	if best != nil {
-		return best, ""
+	if len(candidates) != 0 {
+		sort.Slice(candidates, func(i, j int) bool {
+			return betterFit(candidates[i], candidates[j])
+		})
+		return candidates[rand.Intn(min(placementCandidates, len(candidates)))], false, ""
 	}
 
 	if bestUnhealthy != nil {
-		log.WithFields(log.Fields{
-			config.RouterUUID:  request.RouterUUID,
-			"subnetId":         bestUnhealthy.subnetId,
-			"availabilityZone": bestUnhealthy.availabilityZone,
-		}).Errorf("Placement: all candidate subnets are unhealthy (%s); placing anyway, check AWS Health and free IPs of the subnets", p.unhealthySubnetsSummary())
-		return bestUnhealthy, ""
+		return bestUnhealthy, true, p.unhealthySubnetsSummary()
 	}
 
 	lastError := waitingForCapacity
@@ -294,7 +379,7 @@ func (p *placer) pickInstance(request *resourcesToAllocate.ResourcesToAllocate) 
 		lastError = fmt.Sprintf("%s; unhealthy subnets: %s", lastError, unhealthy)
 	}
 
-	return nil, lastError
+	return nil, false, lastError
 }
 
 func betterFit(candidate, current *placementInstance) bool {
@@ -309,9 +394,16 @@ func betterFit(candidate, current *placementInstance) bool {
 	return candidate.cpu < current.cpu
 }
 
-func (p *placer) startTask(ctx context.Context, request *resourcesToAllocate.ResourcesToAllocate, instance placementInstance) {
+func logOnChange(l *log.Entry, request *PlacementRequest, reason string, level log.Level, message string) {
+	if !request.setLastError(reason) {
+		level = log.DebugLevel
+	}
+	l.Log(level, message)
+}
+
+func (p *placer) startTask(ctx context.Context, request *PlacementRequest, instance placementInstance) {
 	l := log.WithFields(log.Fields{
-		config.RouterUUID:   request.RouterUUID,
+		config.RouterUUID:   request.Resources.RouterUUID,
 		"family":            request.Family,
 		"containerInstance": instance.arn,
 		"ec2InstanceId":     instance.ec2InstanceId,
@@ -333,71 +425,51 @@ func (p *placer) startTask(ctx context.Context, request *resourcesToAllocate.Res
 		},
 	})
 	if err != nil {
-		errStr := err.Error()
-		switch {
-		case strings.Contains(errStr, "ThrottlingException"):
-			l.WithError(err).Warn("Placement: StartTask throttled, request stays queued")
-			p.throttled.Store(true)
-		case strings.Contains(errStr, "TaskDefinition not found"):
-			l.WithError(err).Error("Placement: task definition not found")
-			p.fail(request, fmt.Sprintf("image not found: '%s'", request.Family))
-		case strings.Contains(errStr, "AccessDeniedException"), strings.Contains(errStr, "InvalidParameterException"):
-			l.WithError(err).Error("Placement: StartTask rejected")
-			p.fail(request, fmt.Sprintf("failed to start task: %s", errStr))
-		default:
-			l.WithError(err).Error("Placement: StartTask failed, request stays queued")
-			p.reportSubnetFailure(instance, errStr)
-			p.setLastError(request, errStr)
-			p.invalidateInstances()
-		}
+		p.handleStartTaskError(l, request, instance, err)
 		return
 	}
+
+	request.clientErrorCode, request.clientErrorCount = "", 0
 
 	if len(output.Failures) != 0 {
 		reason := aws.ToString(output.Failures[0].Reason)
 		detail := aws.ToString(output.Failures[0].Detail)
-		l.WithFields(log.Fields{"reason": reason, "detail": detail}).Warn("Placement: StartTask returned failure, request stays queued")
 
 		switch {
 		case reason == "RESOURCE:ENI":
 			p.mutex.Lock()
-			p.eniFull[instance.arn] = instance.taskCount - 1
+			p.eniFull[instance.arn] = eniMarker{taskCount: instance.taskCount - 1, at: time.Now()}
 			p.mutex.Unlock()
 		case strings.HasPrefix(reason, "RESOURCE:"), reason == "AGENT":
 		default:
 			p.reportSubnetFailure(instance, fmt.Sprintf("%s %s", reason, detail))
 		}
 
-		p.setLastError(request, strings.TrimSpace(fmt.Sprintf("%s %s", reason, detail)))
+		logOnChange(l.WithFields(log.Fields{"reason": reason, "detail": detail}), request, strings.TrimSpace(fmt.Sprintf("%s %s", reason, detail)),
+			log.WarnLevel, "Placement: StartTask returned failure, request stays queued")
+		request.retryAfter(retryDelay, retryJitter)
 		p.invalidateInstances()
 		return
 	}
 
 	if len(output.Tasks) == 0 {
-		l.Warn("Placement: StartTask response contains no tasks, request stays queued")
+		logOnChange(l, request, "StartTask response contains no tasks", log.WarnLevel, "Placement: StartTask response contains no tasks, request stays queued")
+		request.retryAfter(retryDelay, retryJitter)
 		p.invalidateInstances()
 		return
 	}
 
 	taskArn := aws.ToString(output.Tasks[0].TaskArn)
-	l = l.WithField("taskArn", taskArn)
+	taskId := strings.Split(taskArn, "/")[2]
+	l = l.WithField(config.TaskIdKey, taskId)
 
-	err = resourcesToAllocate.WritePlacementStatus(&resourcesToAllocate.PlacementStatus{
-		RouterUUID:       request.RouterUUID,
-		State:            resourcesToAllocate.PlacementPlaced,
-		TaskArn:          taskArn,
-		SubnetId:         instance.subnetId,
-		AvailabilityZone: instance.availabilityZone,
-	})
-	if err != nil {
-		l.WithError(err).Error("Placement: failed to write placement status, stopping task")
-		taskId := strings.Split(taskArn, "/")[2]
+	p.dequeue(request)
+
+	result := PlacementResult{TaskArn: taskArn, SubnetId: instance.subnetId, AvailabilityZone: instance.availabilityZone}
+	if !utils.SendToChanIfNotBlocked(request.ResultCh, result) {
+		l.Warn("Placement: task started after register stopped waiting, stopping it")
 		go StopTaskForcibly(context.Background(), taskId, mapper.TaskStartupFailure)
 		return
-	}
-
-	if err := resourcesToAllocate.DeletePlacementRequest(request); err != nil {
-		l.WithError(err).Error("Placement: failed to delete placement request")
 	}
 
 	p.mutex.Lock()
@@ -407,46 +479,61 @@ func (p *placer) startTask(ctx context.Context, request *resourcesToAllocate.Res
 	l.Info("Placement: task started")
 }
 
-func (p *placer) fail(request *resourcesToAllocate.ResourcesToAllocate, reason string) {
-	l := log.WithField(config.RouterUUID, request.RouterUUID)
+func (p *placer) handleStartTaskError(l *log.Entry, request *PlacementRequest, instance placementInstance, err error) {
+	l = l.WithError(err)
 
-	err := resourcesToAllocate.WritePlacementStatus(&resourcesToAllocate.PlacementStatus{
-		RouterUUID: request.RouterUUID,
-		State:      resourcesToAllocate.PlacementFailed,
-		Error:      reason,
-	})
-	if err != nil {
-		l.WithError(err).Error("Placement: failed to write placement status")
-	}
-
-	if err := resourcesToAllocate.DeletePlacementRequest(request); err != nil {
-		l.WithError(err).Error("Placement: failed to delete placement request")
-	}
-}
-
-func (p *placer) setLastError(request *resourcesToAllocate.ResourcesToAllocate, lastError string) {
-	id := requestId(request)
-
-	p.mutex.Lock()
-	if p.lastErrors[id] == lastError {
-		p.mutex.Unlock()
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		request.clientErrorCode, request.clientErrorCount = "", 0
+		logOnChange(l, request, err.Error(), log.ErrorLevel, "Placement: StartTask failed, request stays queued")
+		p.reportSubnetFailure(instance, err.Error())
+		request.retryAfter(retryDelay, retryJitter)
+		p.invalidateInstances()
 		return
 	}
-	p.lastErrors[id] = lastError
-	p.mutex.Unlock()
 
-	err := resourcesToAllocate.WritePlacementStatus(&resourcesToAllocate.PlacementStatus{
-		RouterUUID: request.RouterUUID,
-		State:      resourcesToAllocate.PlacementQueued,
-		LastError:  lastError,
-	})
-	if err != nil {
-		log.WithError(err).WithField(config.RouterUUID, request.RouterUUID).Error("Placement: failed to write placement status")
+	code, message := apiErr.ErrorCode(), apiErr.ErrorMessage()
+	switch {
+	case code == "ThrottlingException":
+		logOnChange(l, request, code, log.WarnLevel, "Placement: StartTask throttled, request stays queued")
+		p.throttled.Store(true)
+		request.retryAfter(throttleDelay, throttleJitter)
+		return
+	case code == "ClientException" && strings.Contains(message, "TaskDefinition not found"):
+		l.Error("Placement: task definition not found")
+		p.fail(request, fmt.Sprintf("image not found: '%s'", request.Family))
+		return
+	case code == "AccessDeniedException", code == "InvalidParameterException", code == "ClusterNotFoundException":
+		l.Error("Placement: StartTask rejected")
+		p.fail(request, fmt.Sprintf("failed to start task: %s", code))
+		return
+	case code == "ClientException" && strings.Contains(message, "capacity limit exceeded"):
+		request.clientErrorCode, request.clientErrorCount = "", 0
+	case apiErr.ErrorFault() == smithy.FaultClient:
+		if request.clientErrorCode == code {
+			request.clientErrorCount++
+		} else {
+			request.clientErrorCode, request.clientErrorCount = code, 1
+		}
+
+		if request.clientErrorCount >= clientErrorThreshold {
+			l.Errorf("Placement: StartTask rejected %d times in a row", request.clientErrorCount)
+			p.fail(request, fmt.Sprintf("failed to start task: %s", code))
+			return
+		}
+	default:
+		request.clientErrorCode, request.clientErrorCount = "", 0
 	}
+
+	logOnChange(l, request, fmt.Sprintf("%s: %s", code, message), log.ErrorLevel, "Placement: StartTask failed, request stays queued")
+	p.reportSubnetFailure(instance, message)
+	request.retryAfter(retryDelay, retryJitter)
+	p.invalidateInstances()
 }
 
-func requestId(request *resourcesToAllocate.ResourcesToAllocate) string {
-	return fmt.Sprintf("%s_%d", request.RouterUUID, request.CreatedAt.UnixNano())
+func (p *placer) fail(request *PlacementRequest, reason string) {
+	p.dequeue(request)
+	utils.SendToChanIfNotBlocked(request.ErrCh, errors.New(reason))
 }
 
 func (p *placer) checkTrackedTasks(ctx context.Context) {
