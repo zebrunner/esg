@@ -15,9 +15,6 @@ import (
 	"github.com/zebrunner/esg/config"
 )
 
-// AutoUpdateVersionSuffix marks auto-update browser image tags and repositories, e.g. 119.0-auto-update.
-const AutoUpdateVersionSuffix = "-auto-update"
-
 var (
 	vendorCapsProcessor            CapsProcessor
 	preConfigurationCapsProcessor  CapsProcessor
@@ -94,11 +91,9 @@ func init() {
 		},
 		"browserVersion": {
 			ValueProcessor: func(value interface{}) interface{} {
-				// debug tags are like 125.0-debug; auto-update tags are like 119.0-auto-update.
+				// debug browser images tags should be like 125.0-debug
 				if v, ok := value.(string); ok {
-					v = strings.TrimSuffix(v, "-debug")
-					v = strings.TrimSuffix(v, AutoUpdateVersionSuffix)
-					return v
+					return strings.TrimSuffix(v, "-debug")
 				}
 				return value
 			},
