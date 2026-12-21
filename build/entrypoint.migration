@@ -17,7 +17,7 @@ goto() {
         ;;
         *)
         echo "[goto] database will be migrated to the version $1"
-        echo "command will be executed: migrate -path migrations -database ${DATABASE} goto $1"
+        echo "command will be executed: migrate -path migrations -database <redacted> goto $1"
         yes | migrate -path migrations -database $DATABASE goto $1
         exit_code=$?
         exit $exit_code
@@ -29,7 +29,7 @@ up() {
   case "$1" in
         "")
             echo "[up] number of migrations was not provided - apply all migrations"
-            echo "command will be executed: migrate -path migrations -database ${DATABASE} up"
+            echo "command will be executed: migrate -path migrations -database <redacted> up"
             yes | migrate -path migrations -database $DATABASE up
             exit_code=$?
             exit $exit_code
@@ -40,7 +40,7 @@ up() {
         ;;
         *)
             echo "[up] apply $1 migrations"
-            echo "command will be executed: migrate -path migrations -database ${DATABASE} up $1"
+            echo "command will be executed: migrate -path migrations -database <redacted> up $1"
             yes | migrate -path migrations -database $DATABASE up $1
             exit_code=$?
             exit $exit_code
@@ -52,7 +52,7 @@ down() {
     case "$1" in
         "")
             echo "[down] number of migrations was not provided - apply all migrations"
-            echo "command will be executed: migrate -path migrations -database ${DATABASE} down"
+            echo "command will be executed: migrate -path migrations -database <redacted> down"
             yes | migrate -path migrations -database $DATABASE down
             exit_code=$?
             exit $exit_code
@@ -63,7 +63,7 @@ down() {
         ;;
         *)
             echo "[down] apply $1 migrations"
-            echo "command will be executed: migrate -path migrations -database ${DATABASE} down $1"
+            echo "command will be executed: migrate -path migrations -database <redacted> down $1"
             yes | migrate -path migrations -database $DATABASE down $1
             exit_code=$?
             exit $exit_code
@@ -73,7 +73,7 @@ down() {
 
 drop() {
     echo "[drop] drop everything inside database"
-    echo "command will be executed: migrate -path migrations -database ${DATABASE} drop -f"
+    echo "command will be executed: migrate -path migrations -database <redacted> drop -f"
     yes | migrate -path migrations -database $DATABASE drop -f
     exit_code=$?
     exit $exit_code
@@ -91,7 +91,7 @@ force() {
         ;;
         *)
         echo "[force] will be set version $1 but don't run migration (ignores dirty state)"
-        echo "command will be executed: migrate -path migrations -database ${DATABASE} force $1"
+        echo "command will be executed: migrate -path migrations -database <redacted> force $1"
         yes | migrate -path migrations -database $DATABASE force $1
         exit_code=$?
         exit $exit_code

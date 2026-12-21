@@ -28,6 +28,7 @@ func CreateUser(c *gin.Context) {
 		c.Error(utils.InvalidApiRequestErr(err.Error())).SetType(gin.ErrorTypePublic)
 		return
 	}
+	c.Set(AdminTargetKey, body.Username)
 
 	password, apiErr := db.CreateUser(body.Username)
 	if apiErr != nil {

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,7 +15,9 @@ import (
 
 	"github.com/aerokube/util"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
+	"github.com/zebrunner/esg/cachemaps/loginlimiter"
 	"github.com/zebrunner/esg/cachemaps/mapper"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
@@ -49,10 +52,22 @@ func Create(c *gin.Context) {
 	}
 	l = l.WithField("user", user)
 
+	if loginlimiter.Blocked(c.Request.Context(), remote, user) {
+		cancel()
+		securityLog(c, EventLoginRateLimited).WithField("user", user).Warn("Too many failed login attempts on session creation")
+		c.Error(utils.TooManyRequestsErr(fmt.Errorf("too many failed login attempts"))).SetType(gin.ErrorTypePublic)
+		return
+	}
+
 	apiErr := db.CheckAuth(user, password)
 	if apiErr != nil {
 		cancel()
-		l.WithError(apiErr).WithField("password", password).Warn("Failed to authenticate user on session creation")
+		if apiErr.Status == http.StatusInternalServerError {
+			l.WithError(apiErr).Warn("Failed to authenticate user on session creation")
+		} else {
+			securityLog(c, EventLoginFailed).WithError(apiErr).WithField("user", user).Warn("Failed to authenticate user on session creation")
+			loginlimiter.RecordFailure(c.Request.Context(), remote, user)
+		}
 		c.Error(utils.AuthErr(fmt.Errorf("invalid username or password"))).SetType(gin.ErrorTypePublic)
 		return
 	}
@@ -350,18 +365,23 @@ func Vnc(c *gin.Context) {
 }
 
 func Logs(c *gin.Context) {
-	user, _, ok := c.Request.BasicAuth()
-	if !ok {
-		c.Error(utils.AuthApiErr("auth data not provided")).SetType(gin.ErrorTypePublic)
+	workspace, apiErr := artifactWorkspace(c)
+	if apiErr != nil {
+		c.Error(apiErr).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	routerUUID := c.Param("session")
-	logFile := strings.Join([]string{user, "artifacts", "test-sessions", routerUUID, "session.log"}, "/")
+	if !isValidResourceID(c, routerUUID) {
+		c.Error(utils.NotFoundApiErr("resource not found")).SetType(gin.ErrorTypePublic)
+		return
+	}
+
+	logFile := strings.Join([]string{workspace, "artifacts", "test-sessions", routerUUID, "session.log"}, "/")
 	presignedUrl, err := service.GeneratePreSignedURL(c.Request.Context(), logFile)
 	if err != nil {
 		log.Printf("[URL GENERATION FAILED] %v", err)
-		c.Error(utils.NotFoundApiErr("resource not found")).SetType(gin.ErrorTypePublic)
+		c.Error(artifactURLErr(err)).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -369,23 +389,28 @@ func Logs(c *gin.Context) {
 }
 
 func Video(c *gin.Context) {
-	user, _, ok := c.Request.BasicAuth()
-	if !ok {
-		c.Error(utils.AuthApiErr("auth data not provided")).SetType(gin.ErrorTypePublic)
+	workspace, apiErr := artifactWorkspace(c)
+	if apiErr != nil {
+		c.Error(apiErr).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	routerUUID := c.Param("session")
-	videoFile := strings.Join([]string{user, "artifacts", "test-sessions", routerUUID, "video.mp4"}, "/")
+	if !isValidResourceID(c, routerUUID) {
+		c.Error(utils.NotFoundApiErr("resource not found")).SetType(gin.ErrorTypePublic)
+		return
+	}
+
+	videoFile := strings.Join([]string{workspace, "artifacts", "test-sessions", routerUUID, "video.mp4"}, "/")
 	presignedUrl, err := service.GeneratePreSignedURL(c.Request.Context(), videoFile)
 	if err != nil {
 		log.WithError(err).WithFields(log.Fields{
-			"user":              user,
+			"workspace":         workspace,
 			"remote":            c.ClientIP(),
 			config.SessionIdKey: routerUUID,
 		}).Error("Failed to create pre signed url to session video")
 
-		c.Error(utils.NotFoundApiErr("resource not found")).SetType(gin.ErrorTypePublic)
+		c.Error(artifactURLErr(err)).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -393,18 +418,23 @@ func Video(c *gin.Context) {
 }
 
 func TaskLog(c *gin.Context) {
-	user, _, ok := c.Request.BasicAuth()
-	if !ok {
-		c.Error(utils.AuthApiErr("auth data not provided")).SetType(gin.ErrorTypePublic)
+	workspace, apiErr := artifactWorkspace(c)
+	if apiErr != nil {
+		c.Error(apiErr).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	routerUUID := c.Param("task")
-	logFile := strings.Join([]string{user, "artifacts", "launches", routerUUID, "console.log"}, "/")
+	if !isValidResourceID(c, routerUUID) {
+		c.Error(utils.NotFoundApiErr("resource not found")).SetType(gin.ErrorTypePublic)
+		return
+	}
+
+	logFile := strings.Join([]string{workspace, "artifacts", "launches", routerUUID, "console.log"}, "/")
 	presignedUrl, err := service.GeneratePreSignedURL(c.Request.Context(), logFile)
 	if err != nil {
 		log.Printf("[URL GENERATION FAILED] %v", err)
-		c.Error(utils.NotFoundApiErr("resource not found")).SetType(gin.ErrorTypePublic)
+		c.Error(artifactURLErr(err)).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -412,19 +442,28 @@ func TaskLog(c *gin.Context) {
 }
 
 func TaskDescribe(c *gin.Context) {
-	user, _, ok := c.Request.BasicAuth()
-	if !ok {
+	isAdmin := c.GetBool(AdminAuthKey)
+	workspace := c.GetString(AuthWorkspaceKey)
+	if !isAdmin && workspace == "" {
 		c.Error(utils.AuthApiErr("auth data not provided")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	routerUUID := c.Param("task")
-	l := log.WithField(config.RouterUUID, routerUUID).WithField("user", user)
+	if !isValidResourceID(c, routerUUID) {
+		c.Error(utils.NotFoundApiErr("session timed out or not found")).SetType(gin.ErrorTypePublic)
+		return
+	}
+
+	l := log.WithField(config.RouterUUID, routerUUID).WithField("workspace", workspace)
 
 	// Think about better impl
 	var apiErr *utils.APIError
 	mapperEntity, err := mapper.Find(routerUUID)
 	if err != nil || mapperEntity == nil {
+		apiErr = utils.NotFoundApiErr("session timed out or not found")
+	} else if !isAdmin && mapperEntity.Workspace != workspace {
+		securityLog(c, EventWorkspaceMismatch).WithField(config.RouterUUID, routerUUID).Warn("Task status requested from another workspace")
 		apiErr = utils.NotFoundApiErr("session timed out or not found")
 	} else if mapperEntity.Status == mapper.Queued {
 		apiErr = utils.NotFoundApiErr("session creation is in queue")
@@ -442,12 +481,49 @@ func TaskDescribe(c *gin.Context) {
 
 	if err != nil {
 		l.Error("Failed to get task status")
-		c.Error(utils.UnknownApiErr(fmt.Sprintf("failed to get task status: %v", err.Error()))).
+		c.Error(utils.InternalApiErr("failed to get task status from AWS", err)).
 			SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": result.Tasks[0].LastStatus})
+}
+
+func artifactWorkspace(c *gin.Context) (string, *utils.APIError) {
+	if c.GetBool(AdminAuthKey) {
+		workspace := c.Query("workspace")
+		if workspace == "" || strings.Contains(workspace, "/") {
+			return "", utils.InvalidApiRequestErr("valid workspace query parameter is required")
+		}
+		return workspace, nil
+	}
+
+	workspace := c.GetString(AuthWorkspaceKey)
+	if workspace == "" {
+		return "", utils.AuthApiErr("auth data not provided")
+	}
+	return workspace, nil
+}
+
+func artifactURLErr(err error) *utils.APIError {
+	if errors.Is(err, service.ErrArtifactNotFound) {
+		return utils.NotFoundApiErr("resource not found")
+	}
+	return utils.InternalApiErr("failed to get resource from storage", err)
+}
+
+func isValidResourceID(c *gin.Context, value string) bool {
+	if isValidUUID(value) {
+		return true
+	}
+
+	securityLog(c, EventInvalidID).WithField("id", value).Warn("Invalid resource ID requested")
+	return false
+}
+
+func isValidUUID(value string) bool {
+	parsed, err := uuid.Parse(value)
+	return err == nil && parsed.String() == value
 }
 
 func Downloads(c *gin.Context) {

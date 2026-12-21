@@ -11,6 +11,8 @@ import (
 type APIError struct {
 	Status  int
 	Message string
+	Cause   error
+	ErrorID string
 }
 
 func (apiErr *APIError) Error() string {
@@ -18,21 +20,37 @@ func (apiErr *APIError) Error() string {
 }
 
 func (apiErr *APIError) SendEncodedResponse(c *gin.Context) {
+	if apiErr.ErrorID == "" {
+		c.JSON(apiErr.Status, gin.H{
+			"error": apiErr.Message,
+		})
+		return
+	}
+
 	c.JSON(apiErr.Status, gin.H{
-		"error": apiErr.Message,
+		"error":   fmt.Sprintf("%s (error ID: %s)", apiErr.Message, apiErr.ErrorID),
+		"errorId": apiErr.ErrorID,
 	})
 }
 
-func UnknownApiErr(message string) *APIError {
+func InternalApiErr(message string, cause error) *APIError {
 	return &APIError{
 		Status:  http.StatusInternalServerError,
 		Message: message,
+		Cause:   cause,
 	}
 }
 
 func AuthApiErr(message string) *APIError {
 	return &APIError{
 		Status:  http.StatusUnauthorized,
+		Message: message,
+	}
+}
+
+func TooManyRequestsApiErr(message string) *APIError {
+	return &APIError{
+		Status:  http.StatusTooManyRequests,
 		Message: message,
 	}
 }
@@ -118,6 +136,15 @@ func SessionStoppedErr(err error, extraInfo ...string) *SeleniumError {
 	return &SeleniumError{
 		ResponseStatus: http.StatusConflict,
 		Name:           "session stopped",
+		MainErr:        err,
+		DebugInfo:      extraInfo,
+	}
+}
+
+func TooManyRequestsErr(err error, extraInfo ...string) *SeleniumError {
+	return &SeleniumError{
+		ResponseStatus: http.StatusTooManyRequests,
+		Name:           "too many requests",
 		MainErr:        err,
 		DebugInfo:      extraInfo,
 	}

@@ -391,6 +391,7 @@ func main() {
 	}()
 
 	flag.Parse()
+	config.LoadSecretsFromEnv()
 
 	log.SetLevel(config.Conf.ParseLogLevel())
 

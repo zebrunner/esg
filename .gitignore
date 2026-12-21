@@ -174,3 +174,6 @@ build.sh
 # Ai rules
 .cursorrules
 .cursor/rules/
+
+# Claude AI
+.claude/

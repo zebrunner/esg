@@ -1,18 +1,126 @@
 package handlers
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"fmt"
+	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
+	"github.com/zebrunner/esg/cachemaps/loginlimiter"
 	"github.com/zebrunner/esg/cachemaps/mapper"
 	"github.com/zebrunner/esg/cachemaps/utilsmap"
 	"github.com/zebrunner/esg/config"
 	"github.com/zebrunner/esg/db"
 	"github.com/zebrunner/esg/utils"
 )
+
+const (
+	AuthWorkspaceKey = "_authWorkspace"
+	AdminAuthKey     = "_adminAuth"
+	AdminTargetKey   = "_adminTarget"
+)
+
+const (
+	SecurityEventField     = "security_event"
+	EventLoginFailed       = "login_failed"
+	EventLoginRateLimited  = "login_rate_limited"
+	EventAdminLoginFailed  = "admin_login_failed"
+	EventAdminAction       = "admin_action"
+	EventWorkspaceMismatch = "workspace_mismatch"
+	EventInvalidID         = "invalid_id"
+	EventScannerProbe      = "scanner_probe"
+	EventUnknownRoute      = "unknown_route"
+)
+
+const maxLoggedValueLength = 200
+
+var (
+	scannerPathParts = []string{
+		"/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store", "/.htaccess", "/.htpasswd",
+		"/wp-", "/wordpress", "/phpmyadmin", "/pma", "/vendor/phpunit", "/actuator",
+		"/cgi-bin", "/server-status", "/config.json", "/debug/", "/console",
+	}
+	scannerPathSuffixes = []string{
+		".php", ".asp", ".aspx", ".jsp", ".cgi", ".sql", ".bak", ".zip", ".tar.gz",
+	}
+)
+
+func UnknownRoute(c *gin.Context) {
+	path := c.Request.URL.Path
+	event := EventUnknownRoute
+	if isScannerPath(path) {
+		event = EventScannerProbe
+	}
+
+	securityLog(c, event).WithFields(log.Fields{
+		"method":     c.Request.Method,
+		"path":       truncate(path),
+		"user_agent": truncate(c.Request.UserAgent()),
+	}).Info("Request to unknown route")
+}
+
+func isScannerPath(path string) bool {
+	lowerPath := strings.ToLower(path)
+	for _, part := range scannerPathParts {
+		if strings.Contains(lowerPath, part) {
+			return true
+		}
+	}
+	for _, suffix := range scannerPathSuffixes {
+		if strings.HasSuffix(lowerPath, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func truncate(value string) string {
+	if len(value) > maxLoggedValueLength {
+		return value[:maxLoggedValueLength]
+	}
+	return value
+}
+
+func securityLog(c *gin.Context, event string) *log.Entry {
+	fields := log.Fields{
+		SecurityEventField: event,
+		"client":           c.ClientIP(),
+	}
+	if workspace := c.GetString(AuthWorkspaceKey); workspace != "" {
+		fields["workspace"] = workspace
+	}
+	return log.WithFields(fields)
+}
+
+func AdminAudit(c *gin.Context) {
+	c.Next()
+	if !c.GetBool(AdminAuthKey) {
+		return
+	}
+
+	entry := securityLog(c, EventAdminAction).WithFields(log.Fields{
+		"method": c.Request.Method,
+		"path":   truncate(c.Request.URL.Path),
+		"status": c.Writer.Status(),
+	})
+	target := c.GetString(AdminTargetKey)
+	if target == "" {
+		target = c.Param("username")
+	}
+	if target == "" {
+		target = c.Query("workspace")
+	}
+	if target != "" {
+		entry = entry.WithField("target", truncate(target))
+	}
+	entry.Info("Admin action")
+}
 
 func APIError(c *gin.Context) {
 	c.Next()
@@ -38,7 +146,17 @@ func APIError(c *gin.Context) {
 
 	if apiErr == nil {
 		log.Debug("APIError(): intercepted error is either not public or not Api Error type. Setting default values...")
-		apiErr = utils.UnknownApiErr("internal server error")
+		apiErr = utils.InternalApiErr("internal server error", c.Errors.Last())
+	}
+
+	if apiErr.Status >= http.StatusInternalServerError {
+		apiErr.ErrorID = uuid.NewString()
+		log.WithError(apiErr.Cause).WithFields(log.Fields{
+			"error_id": apiErr.ErrorID,
+			"client":   c.ClientIP(),
+			"method":   c.Request.Method,
+			"path":     truncate(c.Request.URL.Path),
+		}).Error(apiErr.Message)
 	}
 
 	log.WithFields(log.Fields{
@@ -178,18 +296,43 @@ func APIAuthentication(c *gin.Context) {
 		return
 	}
 
-	apiErr := db.CheckAuth(username, password)
-	if apiErr != nil {
-		log.WithError(apiErr).WithFields(log.Fields{
-			"client":   c.ClientIP(),
-			"user":     username,
-			"password": password,
-		}).Warn("Failed to authenticate user")
+	if loginlimiter.Blocked(c.Request.Context(), c.ClientIP(), username) {
+		securityLog(c, EventLoginRateLimited).WithField("user", username).Warn("Too many failed login attempts")
 
-		c.Error(apiErr).SetType(gin.ErrorTypePublic)
+		c.Error(utils.TooManyRequestsApiErr("too many failed login attempts")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
+
+	apiErr := db.CheckAuth(username, password)
+	if apiErr != nil {
+		if apiErr.Status == http.StatusInternalServerError {
+			log.WithError(apiErr).WithFields(log.Fields{
+				"client": c.ClientIP(),
+				"user":   username,
+			}).Warn("Failed to authenticate user")
+
+			c.Error(utils.InternalApiErr("failed to check credentials", apiErr)).SetType(gin.ErrorTypePublic)
+		} else {
+			securityLog(c, EventLoginFailed).WithError(apiErr).WithField("user", username).Warn("Failed to authenticate user")
+
+			loginlimiter.RecordFailure(c.Request.Context(), c.ClientIP(), username)
+			c.Error(utils.AuthApiErr("invalid username or password")).SetType(gin.ErrorTypePublic)
+		}
+		c.Abort()
+		return
+	}
+
+	workspace, err := db.GetWorkspace(username)
+	if err != nil {
+		log.WithError(err).WithField("client", c.ClientIP()).Warn("Failed to resolve workspace")
+
+		c.Error(utils.AuthApiErr("invalid username or password")).SetType(gin.ErrorTypePublic)
+		c.Abort()
+		return
+	}
+
+	c.Set(AuthWorkspaceKey, workspace)
 }
 
 func UpdateLastAccessTime(c *gin.Context) {
@@ -209,24 +352,39 @@ func UpdateLastAccessTime(c *gin.Context) {
 func LowLvlAuthentication(c *gin.Context) {
 	username, password, ok := c.Request.BasicAuth()
 	if !ok {
-		log.WithField("client", c.ClientIP()).Warn("Auth credentials not found")
+		securityLog(c, EventAdminLoginFailed).Warn("Auth credentials not found")
 
 		c.Error(utils.AuthApiErr("auth credentials not found")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
 
-	if username != "root" || password != os.Getenv("API_ACCESS_KEY") {
-		log.WithFields(log.Fields{
-			"client":   c.ClientIP(),
-			"user":     username,
-			"password": password,
-		}).Warn("Failed to authenticate user")
+	accessKey := os.Getenv("API_ACCESS_KEY")
+	if accessKey == "" {
+		log.WithField("client", c.ClientIP()).Error("Admin API is disabled because API_ACCESS_KEY is not set")
+
+		c.Error(utils.AuthApiErr("admin API is disabled")).SetType(gin.ErrorTypePublic)
+		c.Abort()
+		return
+	}
+
+	usernameValid := secureEqual(username, "root")
+	passwordValid := secureEqual(password, accessKey)
+	if !usernameValid || !passwordValid {
+		securityLog(c, EventAdminLoginFailed).WithField("user", username).Warn("Failed to authenticate user")
 
 		c.Error(utils.AuthApiErr("provided credentials not valid")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
+
+	c.Set(AdminAuthKey, true)
+}
+
+func secureEqual(actual, expected string) bool {
+	actualHash := sha256.Sum256([]byte(actual))
+	expectedHash := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(actualHash[:], expectedHash[:]) == 1
 }
 
 // #1056: Small chance of double shaping on generic task abort

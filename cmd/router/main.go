@@ -91,9 +91,25 @@ func getRouterBasis() *gin.Engine {
 	r := gin.New()
 	r.ForwardedByClientIP = true
 
-	r.Use(gin.LoggerWithFormatter(utils.TraceLogFromating), gin.Recovery())
+	trustedProxies := make([]string, 0)
+	for _, proxy := range strings.Split(config.Conf.TrustedProxies, ",") {
+		if proxy = strings.TrimSpace(proxy); proxy != "" {
+			trustedProxies = append(trustedProxies, proxy)
+		}
+	}
+	if len(trustedProxies) > 0 {
+		trustedProxies = append(trustedProxies, "127.0.0.0/8", "::1/128")
+		if err := r.SetTrustedProxies(trustedProxies); err != nil {
+			utils.ExitWithError(err, "Failed to set trusted proxies", log.NewEntry(log.StandardLogger()))
+		}
+	}
 
-	lowLvlApi := r.Group("/api", handlers.APIError, handlers.LowLvlAuthentication)
+	r.Use(gin.LoggerWithFormatter(utils.TraceLogFromating), gin.Recovery())
+	if config.Conf.LogUnknownRoutes {
+		r.NoRoute(handlers.UnknownRoute)
+	}
+
+	lowLvlApi := r.Group("/api", handlers.AdminAudit, handlers.APIError, handlers.LowLvlAuthentication)
 	{
 		lowLvlApi.POST("/users", handlers.CreateUser)
 		lowLvlApi.DELETE("/users/:username", handlers.DeleteUser)
@@ -177,10 +193,10 @@ func CreateRouter() *gin.Engine {
 	{
 		httpHub.GET("/status", handlers.APIAuthentication, handlers.ClusterStatus)
 		httpHub.GET("/browsers", handlers.ListDrivers)
-		httpHub.GET("/logs/:session", handlers.Logs)
-		httpHub.GET("/video/:session", handlers.Video)
-		httpHub.GET("/tasks/:task/log", handlers.TaskLog)
-		httpHub.GET("/tasks/:task/status", handlers.TaskDescribe)
+		httpHub.GET("/logs/:session", handlers.APIAuthentication, handlers.Logs)
+		httpHub.GET("/video/:session", handlers.APIAuthentication, handlers.Video)
+		httpHub.GET("/tasks/:task/log", handlers.APIAuthentication, handlers.TaskLog)
+		httpHub.GET("/tasks/:task/status", handlers.APIAuthentication, handlers.TaskDescribe)
 	}
 
 	return r
@@ -269,6 +285,7 @@ func main() {
 	}()
 
 	flag.Parse()
+	config.LoadSecretsFromEnv()
 
 	environment.ResolveImageOverrides()
 
