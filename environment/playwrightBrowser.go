@@ -18,7 +18,6 @@ import (
 const (
 	playwrightPort        int64 = 5555
 	playwrightControlPort int64 = 5556
-	playwrightCdpPort     int64 = 9222
 )
 
 // The image ships no branded channels, so chrome and edge resolve to the bundled chromium engine.
@@ -104,7 +103,6 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 			"driver":         {ContainerPort: playwrightPort, HostPort: 0},
 			"control":        {ContainerPort: playwrightControlPort, HostPort: 0},
 			"vnc":            {ContainerPort: vncPort, HostPort: 0},
-			"devtools":       {ContainerPort: playwrightCdpPort, HostPort: 0},
 			"fileserverPort": {ContainerPort: fileserverPort, HostPort: 0},
 			"clipboardPort":  {ContainerPort: clipboardPort, HostPort: 0},
 		},
@@ -252,10 +250,8 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 				"playwrightRefresh": {ContainerPort: playwrightControlPort, HostPort: 0, Path: "/refresh"},
 				"playwrightHealth":  {ContainerPort: playwrightControlPort, HostPort: 0, Path: "/health"},
 				"vnc":               {ContainerPort: vncPort, HostPort: 0, Path: "/"},
-				"devtools":          {ContainerPort: playwrightCdpPort, HostPort: 0, Path: "/"},
 				"fileserver":        {ContainerPort: fileserverPort, HostPort: 0, Path: "/"},
 				"clipboard":         {ContainerPort: clipboardPort, HostPort: 0, Path: "/"},
-				"healthcheck":       {ContainerPort: playwrightCdpPort, HostPort: 0, Path: "/"},
 				"recorderStart":     {ContainerPort: recorderdPort, HostPort: 0, Path: "/start"},
 				"recorderStop":      {ContainerPort: recorderdPort, HostPort: 0, Path: "/stop"},
 				"recorderRotate":    {ContainerPort: recorderdPort, HostPort: 0, Path: "/rotate"},
