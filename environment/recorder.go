@@ -3,6 +3,7 @@ package environment
 import (
 	"net/url"
 	"strings"
+	"unicode"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/config"
@@ -26,7 +27,7 @@ var recorderVariables = []string{
 
 func addRecorderVariables(recorder *Container, variables map[string]string, workspace, routerUUID string) {
 	for _, name := range recorderVariables {
-		if value, ok := variables[name]; ok {
+		if value, ok := variables[name]; ok && !strings.ContainsFunc(value, unicode.IsSpace) {
 			recorder.Env[name] = value
 		}
 	}
@@ -34,16 +35,12 @@ func addRecorderVariables(recorder *Container, variables map[string]string, work
 	address := variables[reportingHostVariable]
 	if address != "" && !isZebrunnerAddress(address, workspace) {
 		log.WithField(config.RouterUUID, routerUUID).WithField("workspace", workspace).
-			Warn("Reporting server hostname differs from the configured Zebrunner host")
+			Warn("Live logs are disabled because the reporting server hostname differs from the configured Zebrunner host")
+		recorder.Env["BASIC_AUTH"] = ""
 	}
 }
 
 func isZebrunnerAddress(address, workspace string) bool {
-	actual, err := url.Parse(address)
-	if err != nil {
-		return false
-	}
-
 	expected, err := url.Parse(config.Conf.ZebrunnerHost)
 	if err != nil || expected.Host == "" {
 		return false
@@ -54,5 +51,5 @@ func isZebrunnerAddress(address, workspace string) bool {
 		expectedHost = workspace + "." + expectedHost
 	}
 
-	return actual.Scheme == expected.Scheme && strings.EqualFold(actual.Host, expectedHost)
+	return strings.EqualFold(strings.TrimSuffix(address, "/"), expected.Scheme+"://"+expectedHost)
 }
