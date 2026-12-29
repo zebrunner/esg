@@ -35,7 +35,7 @@ func CreateUser(c *gin.Context) {
 		return
 	}
 
-	log.WithField("username", body.Username).Info("successfully created new user")
+	log.WithField("user", body.Username).Info("User created")
 	c.JSON(http.StatusOK, gin.H{
 		"accessToken": password,
 	})
@@ -49,7 +49,7 @@ func DeleteUser(c *gin.Context) {
 		return
 	}
 
-	log.WithField("username", username).Info("successfully deleted user")
+	log.WithField("user", username).Info("User deleted")
 	c.Status(http.StatusOK)
 }
 
@@ -68,7 +68,7 @@ func RefreshToken(c *gin.Context) {
 		return
 	}
 
-	log.WithField("username", user).Info("successfully refreshed token")
+	log.WithField("user", user).Info("User access token refreshed")
 	c.JSON(http.StatusOK, gin.H{
 		"accessToken": password,
 	})
@@ -90,6 +90,6 @@ func UserActivation(c *gin.Context) {
 		return
 	}
 
-	log.WithField("username", user).WithField("active", body.IsActive).Info("successfully changed user's activation")
+	log.WithField("user", user).WithField("active", body.IsActive).Info("User activation changed")
 	c.Status(http.StatusOK)
 }

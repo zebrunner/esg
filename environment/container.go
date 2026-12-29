@@ -10,6 +10,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/images"
+	"github.com/zebrunner/esg/utils"
 )
 
 var (
@@ -161,19 +162,22 @@ func calculateResources(env *ExecutionEnvironment, resourcesArr ...*resourceCalc
 		isCpuOk, isMemoryOk := resourcesLeft.Compare(r.MinimumRes)
 		if !isCpuOk || !isMemoryOk {
 			r.Container.Res = Resources{-1, -1}
-			return fmt.Errorf("environment is not supported with current min instance type")
+			return &utils.ClientError{
+				Message: "The ESG servers are too small for this session. Contact your ESG administrator.",
+				Details: fmt.Sprintf("The servers in the cluster are too small for this session. The %s container needs at least %d CPU units and %d MiB of memory, but only %d CPU units and %d MiB are available.", r.Container.Name, r.MinimumRes.Cpu, r.MinimumRes.Memory, resourcesLeft.Cpu, resourcesLeft.Memory),
+			}
 		}
 
 		wantedCpu := r.Cpu.ToPrimitive() - r.MinimumRes.Cpu
 		if wantedCpu < 0 {
-			log.WithFields(log.Fields{"wantedCpu": r.Cpu.ToPrimitive(), "minimumCpu": r.MinimumRes.Cpu, "container": r.Container.Name}).Trace("Increased requested cpu to min values")
+			log.WithFields(log.Fields{"wantedCpu": r.Cpu.ToPrimitive(), "minimumCpu": r.MinimumRes.Cpu, "container": r.Container.Name}).Trace("Raised requested cpu to the minimum")
 			r.Cpu.From(r.MinimumRes.Cpu)
 			wantedCpu = 0
 		}
 
 		wantedMemory := r.Memory.ToPrimitive() - r.MinimumRes.Memory
 		if wantedMemory < 0 {
-			log.WithFields(log.Fields{"wantedMemory": r.Memory.ToPrimitive(), "minimumMemory": r.MinimumRes.Memory, "container": r.Container.Name}).Trace("Increased requested memory to min values")
+			log.WithFields(log.Fields{"wantedMemory": r.Memory.ToPrimitive(), "minimumMemory": r.MinimumRes.Memory, "container": r.Container.Name}).Trace("Raised requested memory to the minimum")
 			r.Memory.From(r.MinimumRes.Memory)
 			wantedMemory = 0
 		}
@@ -199,7 +203,7 @@ func calculateResources(env *ExecutionEnvironment, resourcesArr ...*resourceCalc
 	if !cpuEnough {
 		if resourcesLeft.Cpu == 0 {
 			for _, r := range resourcesArr {
-				log.WithFields(log.Fields{"wantedCpu": r.wantedRes.Cpu, "availiableCpu": r.MinimumRes.Cpu, "container": r.Container.Name}).Trace("Decreased requested cpu to min values")
+				log.WithFields(log.Fields{"wantedCpu": r.wantedRes.Cpu, "availableCpu": r.MinimumRes.Cpu, "container": r.Container.Name}).Debug("Reduced requested cpu to the minimum")
 				r.wantedRes.Cpu = 0
 			}
 		} else {
@@ -208,7 +212,7 @@ func calculateResources(env *ExecutionEnvironment, resourcesArr ...*resourceCalc
 				// decrease cpu in the same proportion for all conainers
 				oldCpu := r.wantedRes.Cpu + r.MinimumRes.Cpu
 				r.wantedRes.Cpu = int64(float64(r.wantedRes.Cpu) / cpuExceedsMaximum)
-				log.WithFields(log.Fields{"wantedCpu": oldCpu, "availiableCpu": r.wantedRes.Cpu + r.MinimumRes.Cpu, "container": r.Container.Name}).Trace("Decreased requested cpu")
+				log.WithFields(log.Fields{"wantedCpu": oldCpu, "availableCpu": r.wantedRes.Cpu + r.MinimumRes.Cpu, "container": r.Container.Name}).Debug("Reduced requested cpu to fit the server")
 			}
 		}
 	}
@@ -216,7 +220,7 @@ func calculateResources(env *ExecutionEnvironment, resourcesArr ...*resourceCalc
 	if !memoryEnough {
 		if resourcesLeft.Memory == 0 {
 			for _, r := range resourcesArr {
-				log.WithFields(log.Fields{"wantedMemory": r.wantedRes.Memory, "availiableMemory": r.MinimumRes.Memory, "container": r.Container.Name}).Trace("Decreased requested memory to min values")
+				log.WithFields(log.Fields{"wantedMemory": r.wantedRes.Memory, "availableMemory": r.MinimumRes.Memory, "container": r.Container.Name}).Debug("Reduced requested memory to the minimum")
 				r.wantedRes.Memory = 0
 			}
 		} else {
@@ -225,7 +229,7 @@ func calculateResources(env *ExecutionEnvironment, resourcesArr ...*resourceCalc
 				// decrease memory in the same proportion for all conainers
 				oldMemory := r.wantedRes.Memory + r.MinimumRes.Memory
 				r.wantedRes.Memory = int64(float64(r.wantedRes.Memory) / memoryExceedsMaximum)
-				log.WithFields(log.Fields{"wantedMemory": oldMemory, "availiableMemory": r.wantedRes.Memory + r.MinimumRes.Memory, "container": r.Container.Name}).Trace("Decreased requested memory")
+				log.WithFields(log.Fields{"wantedMemory": oldMemory, "availableMemory": r.wantedRes.Memory + r.MinimumRes.Memory, "container": r.Container.Name}).Debug("Reduced requested memory to fit the server")
 			}
 		}
 	}

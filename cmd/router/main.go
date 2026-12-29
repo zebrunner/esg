@@ -199,6 +199,11 @@ func InitClusterInfo(ctx context.Context) error {
 		return err
 	}
 
+	config.Conf.CheckCapacityProviders(func(name string) bool {
+		_, ok := scalersMap[name]
+		return ok
+	})
+
 	for capacityProvider, scaler := range scalersMap {
 		environment.AddSmallestInstanceResources(scaler.InstanceResources.CPU, scaler.InstanceResources.Memory, capacityProvider)
 	}
@@ -214,7 +219,7 @@ func InitClusterInfo(ctx context.Context) error {
 		if ok, err := definitions.IsTaskDefinitionRefreshDone(); err != nil {
 			retryCount--
 			if retryCount <= 0 {
-				log.WithError(err).Error("Failed to get expected response from e3s definitions service")
+				log.WithError(err).Error("Task definitions service did not respond")
 				return err
 			}
 		} else if ok {
@@ -277,6 +282,9 @@ func main() {
 		FullTimestamp: true,
 		DisableColors: true,
 	})
+	config.Conf.LogStartup("router")
+	config.Conf.CheckZebrunnerSettings()
+	config.Conf.CheckArtifactSettings()
 
 	if config.Conf.ProductionEnv {
 		gin.SetMode(gin.ReleaseMode)
@@ -299,7 +307,7 @@ func main() {
 
 	err = InitClusterInfo(initCtx)
 	if err != nil {
-		log.WithError(err).Error("Failed to init cluster info")
+		log.WithError(err).Error("Failed to initialize the cluster, starting in limited mode")
 		startMockRouter()
 	} else {
 		startRouter()
@@ -389,9 +397,9 @@ func startRouter() {
 	for routerUUID, routerCtx := range starter.GenericCtxWorker.CtxMap {
 		wg.Add(1)
 		go func(routerUUID string, routerCtx context.Context) {
-			log.WithField(config.RouterUUID, routerUUID).Info("Waiting for task to start")
+			log.WithField(config.RouterUUID, routerUUID).Info("Waiting for task startup before shutdown")
 			<-routerCtx.Done()
-			log.WithField(config.RouterUUID, routerUUID).Info("Task started")
+			log.WithField(config.RouterUUID, routerUUID).Info("Task startup ended")
 			wg.Done()
 		}(routerUUID, routerCtx)
 	}
@@ -404,7 +412,7 @@ func startMockRouter() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
-	log.Infof("Starting mock listener on %s", listen)
+	log.Infof("Listening in limited mode on %s", listen)
 	go CreateMockRouter().Run(listen)
 
 	<-quit

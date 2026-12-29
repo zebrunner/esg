@@ -7,7 +7,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
-	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
 	envtype "github.com/zebrunner/esg/environment/envType"
@@ -43,7 +42,7 @@ func ResolvePlaywrightBrowserType(browserName string) (string, error) {
 
 	browserType, ok := playwrightBrowserTypes[name]
 	if !ok {
-		return "", fmt.Errorf("browser is not supported on playwright platform. browserName=%s", browserName)
+		return "", fmt.Errorf("Browser %q is not supported for Playwright. Use chromium, chrome, edge, firefox, or webkit.", browserName)
 	}
 
 	return browserType, nil
@@ -51,8 +50,6 @@ func ResolvePlaywrightBrowserType(browserName string) (string, error) {
 
 func buildPlaywright(workspace string, routerUUID string, image images.Image, caps *capabilities.Capabilities) (*ExecutionEnvironment, error) {
 	conf := &config.Conf
-
-	log.Trace("caps: ", caps)
 
 	var (
 		logDir    = "/tmp/log"
@@ -72,13 +69,11 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 
 	tz, err := caps.GetTimeZone()
 	if err != nil {
-		log.WithError(err).Error("failed to parse timezone")
 		return nil, err
 	}
 
 	resolution, err := caps.GetScreenResolution()
 	if err != nil {
-		log.WithError(err).Error("failed to parse screenResolution")
 		return nil, err
 	}
 
@@ -92,7 +87,6 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 
 	browserType, err := ResolvePlaywrightBrowserType(caps.BrowserName.ToPrimitive())
 	if err != nil {
-		log.WithError(err).Error("failed to resolve playwright browser type")
 		return nil, err
 	}
 
@@ -189,14 +183,12 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 	if caps.EnableVideo.ToPrimitive() {
 		videoSize, err := caps.GetVideoScreenSize(resolution)
 		if err != nil {
-			log.WithError(err).Error("failed to parse videoScreenSize")
 			return nil, err
 		}
 		recorderContainer.Env["VIDEO_SIZE"] = videoSize
 
 		frameRate, err := caps.GetFrameRate()
 		if err != nil {
-			log.WithError(err).Error("failed to parse frameRate")
 			return nil, err
 		}
 		recorderContainer.Env["FRAME_RATE"] = frameRate

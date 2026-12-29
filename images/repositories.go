@@ -88,6 +88,6 @@ func RepositoryFromString(repName string) (supportedRepository, error) {
 	case FIREFOX_AUTO_UPDATE.String():
 		return FIREFOX_AUTO_UPDATE, nil
 	default:
-		return 0, fmt.Errorf("repository with name `%s` is not supported", repName)
+		return 0, fmt.Errorf("Browser or image %q is not supported.", repName)
 	}
 }

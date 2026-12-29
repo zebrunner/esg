@@ -7,6 +7,6 @@ import (
 )
 
 func ExitWithError(err error, message string, l *log.Entry) {
-	l.WithField("message", message).WithError(err).Fatal("Stopping container...")
+	l.WithError(err).Fatal(message)
 	os.Exit(1)
 }

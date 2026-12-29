@@ -50,13 +50,13 @@ func ExpireAll(ttl time.Duration) error {
 func getDefinitions() (map[string]int64, error) {
 	keys, err := cachemaps.GetKeys(cachemaps.DEFINITION)
 	if err != nil {
-		log.WithError(err).Error("Failed to get all definition keys")
+		log.WithError(err).Error("Failed to list task definitions in Redis")
 		return nil, err
 	}
 
 	hashRevisionArr, err := cachemaps.FindAll[hashRevision](config.RedisCluster.Pipeline(), keys)
 	if err != nil {
-		log.WithError(err).Error("Failed to get all definitions")
+		log.WithError(err).Error("Failed to read task definitions from Redis")
 		return nil, err
 	}
 
@@ -86,7 +86,7 @@ func ActualizeDefinitionsMap(interval time.Duration) {
 	for {
 		defMap, err := getDefinitions()
 		if err != nil {
-			log.Warn("Failed to get all definitions")
+			time.Sleep(15 * time.Second)
 			continue
 		} else {
 			definitionsMap = defMap

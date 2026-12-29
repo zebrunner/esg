@@ -5,7 +5,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
-	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
 	envtype "github.com/zebrunner/esg/environment/envType"
@@ -22,8 +21,6 @@ func buildWindowsBrowser(workspace string, routerUUID string, image images.Image
 
 	logDir := "C:/Users/ContainerAdministrator/Downloads"
 	logVolume := "log"
-
-	log.Trace("caps: ", caps)
 
 	// geckodriver expects lowercase log levels (info, debug, trace)
 	// chrome/edge use uppercase (INFO, DEBUG)

@@ -27,6 +27,7 @@ type scaler struct {
 	autoscalingGroupName string
 	resourcesPerWeight   Resources
 	instanceMinWeight    int64
+	capacityLimited      bool
 	log                  *log.Entry
 }
 
@@ -233,7 +234,7 @@ func (s *scaler) calculateResources(tasks []ecsTypes.Task, currentCapacity int, 
 func (s *scaler) getResourcesForAllocation() []*resourcesToAllocate.ResourcesToAllocate {
 	resources, err := resourcesToAllocate.GetEntitiesOfCapacityProvider(s.CapacityProviderName)
 	if err != nil {
-		log.WithError(err).Error("Failed to get resources for allocation")
+		log.WithError(err).Error("Failed to read capacity requests from Redis")
 		return nil
 	}
 
@@ -326,7 +327,7 @@ func (s *scaler) AdjustCapacity(ctx context.Context) {
 	svc := ecs.NewFromConfig(AwsCfg)
 	tasks, err := GetCapacityProviderTasks(ctx, svc, s.CapacityProviderName)
 	if err != nil {
-		s.log.WithError(err).Error("Failed to get list of running task")
+		s.log.WithError(err).Error("Failed to list running tasks")
 		return
 	}
 
@@ -359,6 +360,7 @@ func (s *scaler) AdjustCapacity(ctx context.Context) {
 	}
 
 	if len(requiredResources) == 0 {
+		s.capacityLimited = false
 		s.ScaleDown(ctx, asg, freeResources)
 	} else {
 		// Check current ASG weight configuration before scale up
@@ -373,7 +375,7 @@ func (s *scaler) AdjustCapacity(ctx context.Context) {
 func (s *scaler) ScaleUp(ctx context.Context, asg *autoscalingTypes.AutoScalingGroup, requiredResources []*Resources) {
 	// No new resources required right now
 	if len(requiredResources) == 0 {
-		s.log.Trace("No new resources required")
+		s.log.Trace("No additional capacity required")
 		return
 	}
 
@@ -388,7 +390,7 @@ func (s *scaler) ScaleUp(ctx context.Context, asg *autoscalingTypes.AutoScalingG
 	s.log.WithFields(log.Fields{
 		"CPU":    totalRequiredResources.CPU,
 		"Memory": totalRequiredResources.Memory,
-	}).Debug("Total required resources")
+	}).Debug("Calculated required capacity")
 
 	requiredCpu := float64(totalRequiredResources.CPU) / float64(s.resourcesPerWeight.CPU)
 	requiredMemory := float64(totalRequiredResources.Memory) / float64(s.resourcesPerWeight.Memory)
@@ -402,18 +404,24 @@ func (s *scaler) ScaleUp(ctx context.Context, asg *autoscalingTypes.AutoScalingG
 			"desired reservation capacity": math.Ceil(desiredReservationCapacity),
 			"desired capacity":             math.Ceil(desiredCapacity),
 			"max reservation capacity":     config.Conf.ReserveMaxCapacity,
-		}).Warn("Triggered max reservation capacity limit")
+		}).Debug("Applied the capacity reserve limit")
 		desiredReservationCapacity = desiredCapacity + float64(config.Conf.ReserveMaxCapacity)
 	}
 
 	newCapacity := int64(math.Ceil(desiredReservationCapacity))
 
-	if newCapacity > int64(aws.ToInt32(asg.MaxSize)) {
+	maxCapacity := int64(aws.ToInt32(asg.MaxSize))
+	limited := newCapacity > maxCapacity
+	if limited && !s.capacityLimited {
 		s.log.WithFields(log.Fields{
-			"maxCapacity":     aws.ToInt32(asg.MaxSize),
-			"desiredCapacity": newCapacity,
-		}).Warn("ASG desired size reached limit!")
-		newCapacity = int64(aws.ToInt32(asg.MaxSize))
+			"maxCapacity":       maxCapacity,
+			"requestedCapacity": newCapacity,
+			"unplacedRequests":  len(requiredResources),
+		}).Warn("Requested capacity including reserve exceeds the scaling limit")
+	}
+	s.capacityLimited = limited
+	if limited {
+		newCapacity = maxCapacity
 	}
 
 	if newCapacity == int64(aws.ToInt32(asg.DesiredCapacity)) {
@@ -428,16 +436,19 @@ func (s *scaler) ScaleUp(ctx context.Context, asg *autoscalingTypes.AutoScalingG
 		return
 	}
 	s.log.WithFields(log.Fields{
-		"oldCapacity": currentCapacity,
-		"newCapacity": newCapacity,
-	}).Info("Capacity updated")
+		"oldCapacity":       currentCapacity,
+		"newCapacity":       newCapacity,
+		"unplacedRequests":  len(requiredResources),
+		"requiredCPU":       totalRequiredResources.CPU,
+		"requiredMemoryMiB": totalRequiredResources.Memory,
+	}).Info("Increased capacity for pending workloads")
 }
 
 func (s *scaler) ScaleDown(ctx context.Context, asg *autoscalingTypes.AutoScalingGroup, freeResources []*Resources) {
 	autoscalingSvc := autoscaling.NewFromConfig(AwsCfg)
 	instancesDetailsMap, err := s.getInstancesInAutoscalingGroup(ctx, autoscalingSvc)
 	if err != nil {
-		s.log.WithError(err).Info("Failed to get instances in autoscaling group")
+		s.log.WithError(err).Error("Failed to list Auto Scaling group instances")
 		return
 	}
 
@@ -462,14 +473,14 @@ func (s *scaler) ScaleDown(ctx context.Context, asg *autoscalingTypes.AutoScalin
 	}
 
 	if allowedCapacityForDeleting == 0 {
-		s.log.Trace("All instances are busy, scale down not allowed")
+		s.log.Trace("All instances are busy, keeping capacity")
 		return
 	}
 
 	svc := ecs.NewFromConfig(AwsCfg)
 	ciArns, err := ListContainerInstances(ctx, svc)
 	if err != nil {
-		s.log.WithError(err).Debug("Failed to list container instances")
+		s.log.WithError(err).Error("Failed to list container instances")
 		return
 	}
 
@@ -513,7 +524,7 @@ func (s *scaler) ScaleDown(ctx context.Context, asg *autoscalingTypes.AutoScalin
 			"capacityToDeleteReserved": math.Ceil(capacityToDeleteReserved),
 			"maxReservationCapacity":   config.Conf.ReserveMaxCapacity,
 			"maxCapacityToDelete":      maxCapacityToDelete,
-		}).Warn("Triggered max reservation capacity limit")
+		}).Debug("Applied the capacity reserve limit")
 		capacityToDeleteReserved = maxCapacityToDelete
 	}
 
@@ -534,7 +545,7 @@ func (s *scaler) ScaleDown(ctx context.Context, asg *autoscalingTypes.AutoScalin
 			weight = newCapacity
 		}
 
-		s.log.WithField("instance", aws.ToString(instance.Ec2InstanceId)).Trace("Stopping instance")
+		s.log.WithField("instance", aws.ToString(instance.Ec2InstanceId)).Debug("Stopping an idle instance")
 		instancesToDelete = append(instancesToDelete, aws.ToString(instance.Ec2InstanceId))
 		containerInstanceToDelete = append(containerInstanceToDelete, aws.ToString(instance.ContainerInstanceArn))
 
@@ -557,7 +568,7 @@ func (s *scaler) ScaleDown(ctx context.Context, asg *autoscalingTypes.AutoScalin
 		ecsSvc := ecs.NewFromConfig(AwsCfg)
 		_, err = ecsSvc.UpdateContainerInstancesState(ctx, stateUpdateInput)
 		if err != nil {
-			s.log.WithError(err).Info("Failed to change status of stopping contaienr-instances to draining")
+			s.log.WithError(err).Error("Failed to drain idle container instances")
 			return
 		}
 	}
@@ -572,13 +583,13 @@ func (s *scaler) ScaleDown(ctx context.Context, asg *autoscalingTypes.AutoScalin
 
 		_, err = autoscalingSvc.SetInstanceProtection(ctx, scaleInDisableInput)
 		if err != nil {
-			s.log.WithError(err).Info("Failed to diable scale-in protection")
+			s.log.WithError(err).Error("Failed to disable scale-in protection")
 			return
 		}
 	}
 
 	if newCapacity >= desiredCapacity {
-		s.log.WithFields(log.Fields{"desiredCapacity": desiredCapacity, "terminatedCapacity": currentCapacity - newCapacity}).Info("Instance rebalance were performed without desired capacity change")
+		s.log.WithFields(log.Fields{"desiredCapacity": desiredCapacity, "drainingCapacity": currentCapacity - newCapacity}).Info("Draining idle instances without changing desired capacity")
 		return
 	}
 
@@ -589,9 +600,10 @@ func (s *scaler) ScaleDown(ctx context.Context, asg *autoscalingTypes.AutoScalin
 	}
 
 	s.log.WithFields(log.Fields{
-		"oldCapacity": desiredCapacity,
-		"newCapacity": newCapacity,
-	}).Info("Capacity updated")
+		"oldCapacity":   desiredCapacity,
+		"newCapacity":   newCapacity,
+		"idleInstances": len(instancesToDelete),
+	}).Info("Reduced capacity after draining idle instances")
 }
 
 func (s *scaler) StopEc2ZombieInstances(ctx context.Context) {
@@ -600,7 +612,7 @@ func (s *scaler) StopEc2ZombieInstances(ctx context.Context) {
 	svc := ecs.NewFromConfig(AwsCfg)
 	ciArns, err := ListContainerInstances(ctx, svc)
 	if err != nil {
-		l.WithError(err).Debug("Failed to list container instances")
+		l.WithError(err).Error("Failed to list container instances")
 		return
 	}
 
@@ -638,7 +650,7 @@ func (s *scaler) StopEc2ZombieInstances(ctx context.Context) {
 
 	autoscalingSvc := autoscaling.NewFromConfig(AwsCfg)
 	for _, instance := range instancesToStop {
-		l.WithField("instance-id", aws.ToString(instance.InstanceId)).WithField("initTimeout", config.Conf.ContainerInstanceInitTimeout.Minutes()).Error("Stopping instance as it failed to init container-instance")
+		l.WithField("instance-id", aws.ToString(instance.InstanceId)).WithField("initTimeout", config.Conf.ContainerInstanceInitTimeout.Minutes()).Error("Terminating an EC2 instance that did not join the ECS cluster in time")
 		stopInstanceInput := &autoscaling.TerminateInstanceInAutoScalingGroupInput{
 			InstanceId:                     instance.InstanceId,
 			ShouldDecrementDesiredCapacity: aws.Bool(false),

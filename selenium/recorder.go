@@ -40,7 +40,7 @@ func StartRecording(network *network.NetworkConfiguration) error {
 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("status code is %v", resp.StatusCode)
+		return fmt.Errorf("recorder returned HTTP %v", resp.StatusCode)
 	}
 
 	return nil
@@ -77,7 +77,7 @@ func RotateRecording(network *network.NetworkConfiguration, newUUID string) (*Ro
 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status code is %v", resp.StatusCode)
+		return nil, fmt.Errorf("recorder returned HTTP %v", resp.StatusCode)
 	}
 
 	var result RotateResult
@@ -109,7 +109,7 @@ func stopRecording(network *network.NetworkConfiguration) error {
 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("status code is %v", resp.StatusCode)
+		return fmt.Errorf("recorder returned HTTP %v", resp.StatusCode)
 	}
 
 	return nil
@@ -135,7 +135,7 @@ func finishRecording(network *network.NetworkConfiguration) error {
 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("status code is %v", resp.StatusCode)
+		return fmt.Errorf("recorder returned HTTP %v", resp.StatusCode)
 	}
 
 	return nil

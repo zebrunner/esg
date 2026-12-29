@@ -62,15 +62,15 @@ func (i Image) GetMockCapabilities() ([]*capabilities.Capabilities, error) {
 
 func GetGenericImage(genericImg string) (*Image, error) {
 	if genericImg == "" {
-		return nil, fmt.Errorf("generic image uri is empty")
+		return nil, fmt.Errorf("Set an image for the test executor.")
 	}
 
 	// Basic validation
 	if strings.HasSuffix(genericImg, "/") {
-		return nil, fmt.Errorf("invalid generic image: trailing slash")
+		return nil, fmt.Errorf("The test executor image is invalid. Remove the trailing slash.")
 	}
 	if strings.HasPrefix(genericImg, ":") {
-		return nil, fmt.Errorf("invalid generic image: missing repository name")
+		return nil, fmt.Errorf("The test executor image is invalid. Add a repository name.")
 	}
 
 	repo := genericImg
@@ -89,7 +89,7 @@ func GetGenericImage(genericImg string) (*Image, error) {
 	}
 
 	if repo == "" {
-		return nil, fmt.Errorf("invalid generic image: empty repository name")
+		return nil, fmt.Errorf("The test executor image is invalid. Add a repository name.")
 	}
 
 	return &Image{
@@ -167,7 +167,7 @@ type excludeRules []string
 
 func getRules(rules string) excludeRules {
 	if rules == "" {
-		log.Trace("No exclude rules were found")
+		log.Trace("EXCLUDE_BROWSERS has no rules")
 		return nil
 	}
 
@@ -391,7 +391,7 @@ out:
 				if excludeRules.isAcceptableImage(imgStr) {
 					images = append(images, img)
 				} else {
-					log.Debug("Excluded " + imgStr + " image for task definition update")
+					log.WithField("image", imgStr).Debug("Image excluded by EXCLUDE_BROWSERS")
 				}
 			}
 		case err := <-errCh:

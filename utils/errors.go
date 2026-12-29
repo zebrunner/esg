@@ -17,9 +17,9 @@ func (apiErr *APIError) Error() string {
 	return apiErr.Message
 }
 
-func (apiErr *APIError) SendEncodedResponse(c *gin.Context) {
+func (apiErr *APIError) SendEncodedResponse(c *gin.Context, referenceID string) {
 	c.JSON(apiErr.Status, gin.H{
-		"error": apiErr.Message,
+		"error": WithReference(apiErr.Message, referenceID),
 	})
 }
 
@@ -40,7 +40,7 @@ func AuthApiErr(message string) *APIError {
 func InvalidApiRequestErr(message string) *APIError {
 	return &APIError{
 		Status:  http.StatusBadRequest,
-		Message: fmt.Sprintf("invalid request body: %v", message),
+		Message: fmt.Sprintf("The request body is invalid. %v", message),
 	}
 }
 
@@ -58,22 +58,37 @@ type SeleniumError struct {
 	DebugInfo      []string
 }
 
-func (seErr *SeleniumError) Error() string {
-	return fmt.Sprintf("%s: %s. %s", seErr.Name, seErr.MainErr.Error(), strings.Join(seErr.DebugInfo, ". "))
+func Reference(id string) string {
+	reference, _, _ := strings.Cut(id, "-")
+	return reference
 }
 
-func (seErr *SeleniumError) SendEncodedResponse(c *gin.Context, enableDebug bool) {
-	var message string
-	if enableDebug {
-		message = fmt.Sprintf("%s. %s", seErr.MainErr, strings.Join(seErr.DebugInfo, ". "))
-	} else {
-		message = seErr.MainErr.Error()
-	}
+func WithReference(message, id string) string {
+	return fmt.Sprintf("%s. Reference ID %s.", strings.TrimSuffix(message, "."), Reference(id))
+}
 
+func (seErr *SeleniumError) Error() string {
+	return fmt.Sprintf("%s: %s", seErr.Name, seErr.Message(true))
+}
+
+func (seErr *SeleniumError) Message(enableDebug bool) string {
+	message := seErr.MainErr.Error()
+	if !enableDebug {
+		return message
+	}
+	for _, info := range seErr.DebugInfo {
+		if !strings.Contains(message, strings.TrimSuffix(info, ".")) {
+			message = strings.TrimSuffix(message, ".") + ". " + info
+		}
+	}
+	return message
+}
+
+func (seErr *SeleniumError) SendEncodedResponse(c *gin.Context, enableDebug bool, referenceID string) {
 	c.JSON(seErr.ResponseStatus, gin.H{
 		"value": gin.H{
 			"error":   seErr.Name,
-			"message": message,
+			"message": WithReference(seErr.Message(enableDebug), referenceID),
 		},
 	})
 }

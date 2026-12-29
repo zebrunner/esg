@@ -12,14 +12,10 @@ import (
 	envtype "github.com/zebrunner/esg/environment/envType"
 	"github.com/zebrunner/esg/environment/network"
 	"github.com/zebrunner/esg/images"
-
-	log "github.com/sirupsen/logrus"
 )
 
 func buildBrowser(workspace string, routerUUID string, image images.Image, caps *capabilities.Capabilities) (*ExecutionEnvironment, error) {
 	conf := &config.Conf
-
-	log.Trace("caps: ", caps)
 
 	var (
 		// Use the Downloads directory as the log directory for browser images.
@@ -52,13 +48,11 @@ func buildBrowser(workspace string, routerUUID string, image images.Image, caps 
 	tz, err := caps.GetTimeZone()
 	// Video recorder & artifacts uploader logic
 	if err != nil {
-		log.WithError(err).Error("failed to parse timezone")
 		return nil, err
 	}
 
 	resolution, err := caps.GetScreenResolution()
 	if err != nil {
-		log.WithError(err).Error("failed to parse screenResolution")
 		return nil, err
 	}
 
@@ -158,14 +152,12 @@ func buildBrowser(workspace string, routerUUID string, image images.Image, caps 
 	if caps.EnableVideo.ToPrimitive() {
 		videoSize, err := caps.GetVideoScreenSize(resolution)
 		if err != nil {
-			log.WithError(err).Error("failed to parse videoScreenSize")
 			return nil, err
 		}
 		recorderContainer.Env["VIDEO_SIZE"] = videoSize
 
 		frameRate, err := caps.GetFrameRate()
 		if err != nil {
-			log.WithError(err).Error("failed to parse frameRate")
 			return nil, err
 		}
 		recorderContainer.Env["FRAME_RATE"] = frameRate
