@@ -1,7 +1,7 @@
 FROM alpine:latest
 
 RUN apk add -U ca-certificates tzdata curl && rm -Rf /var/cache/apk/* \
-    && curl -L https://github.com/golang-migrate/migrate/releases/download/v4.17.1/migrate.linux-amd64.tar.gz | tar -xvz \
+    && curl -L https://github.com/golang-migrate/migrate/releases/download/v4.20.1/migrate.linux-amd64.tar.gz | tar -xvz \
     && cp migrate /usr/bin/migrate \
     && rm -Rf migrate
 

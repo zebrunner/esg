@@ -14,8 +14,8 @@ import (
 const (
 	keyPrefix = "auth-fail:"
 	window    = time.Minute
-	ipLimit   = 50
-	userLimit = 50
+	ipLimit   = 500
+	userLimit = 500
 )
 
 var incrementScript = redis.NewScript(`
