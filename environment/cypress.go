@@ -201,12 +201,7 @@ func buildCypress(workspace string, routerUUID string, image images.Image, caps 
 	}
 
 	//TODO: do we need sharing vars? it is required for the real time logs only (?!)
-	if caps.EnvVariables != nil {
-		for v, k := range caps.EnvVariables {
-			//fmt.Printf("var: %v; %v\n", v, k)
-			recorderContainer.Env[v] = k
-		}
-	}
+	addRecorderVariables(&recorderContainer, caps.EnvVariables, workspace, routerUUID)
 
 	uploaderContainer := Container{
 		Name:        "uploader",
