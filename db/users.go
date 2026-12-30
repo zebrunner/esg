@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net/http"
 	"sync"
 
 	"github.com/zebrunner/esg/config"
@@ -17,6 +18,13 @@ import (
 )
 
 var mutexDB = &sync.RWMutex{}
+
+var ErrUserDeactivated = utils.AuthApiErr("This user is deactivated. Contact your administrator.")
+
+func userStoreErr(name string, err error) *utils.APIError {
+	log.WithError(err).WithField("user", name).Error("Failed to process user data")
+	return utils.InternalApiErr("The user could not be checked because ESG cannot reach its user database.", err)
+}
 
 type User struct {
 	ID        int `db:"id"`
@@ -40,26 +48,25 @@ func generatePassword() (string, error) {
 func CreateUser(name string) (string, *utils.APIError) {
 	dbUser, _ := GetUser(name)
 	if dbUser != nil {
-		return "", utils.InvalidApiRequestErr("user with this name already exists")
+		return "", &utils.APIError{Status: http.StatusBadRequest, Message: "A user with this name already exists."}
 	}
 
 	pwd, err := generatePassword()
 	if err != nil {
-		return "", utils.InternalApiErr("failed to generate password", err)
+		return "", userStoreErr(name, err)
 	}
 
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
 	if err != nil {
-		return "", utils.InternalApiErr("failed to hash password", err)
+		return "", userStoreErr(name, err)
 	}
 
 	createQuery := `INSERT INTO users (name, password) VALUES ($1, $2)`
 	_, err = config.DbConnection.Exec(createQuery, name, string(passwordHash))
 	if err != nil {
-		return "", utils.InternalApiErr("failed to save user to database", err)
+		return "", userStoreErr(name, err)
 	}
 
-	log.WithField("user", name).Debug("User created successfully")
 	return pwd, nil
 }
 
@@ -71,9 +78,9 @@ func GetUser(name string) (*User, *utils.APIError) {
 	mutexDB.Unlock()
 	if err != nil {
 		if err == pgx.ErrNoRows || err == sql.ErrNoRows {
-			return nil, utils.NotFoundApiErr(fmt.Sprintf("user with name %s not found", name))
+			return nil, utils.NotFoundApiErr(fmt.Sprintf("User %s was not found.", name))
 		} else {
-			return nil, utils.InternalApiErr("failed to read user from database", err)
+			return nil, userStoreErr(name, err)
 		}
 	}
 
@@ -89,7 +96,7 @@ func ActivationUser(name string, isActive bool) *utils.APIError {
 	invalidateQuery := `UPDATE users SET is_active = $1, updated_at = now() WHERE users.id = $2`
 	_, err := config.DbConnection.Exec(invalidateQuery, isActive, user.ID)
 	if err != nil {
-		return utils.InternalApiErr("failed to update user in database", err)
+		return userStoreErr(name, err)
 	}
 
 	return nil
@@ -106,7 +113,7 @@ func RefreshToken(name string, pwd *string) (string, *utils.APIError) {
 		var err error
 		password, err = generatePassword()
 		if err != nil {
-			return "", utils.InternalApiErr("failed to generate password", err)
+			return "", userStoreErr(name, err)
 		}
 	} else {
 		password = *pwd
@@ -114,13 +121,13 @@ func RefreshToken(name string, pwd *string) (string, *utils.APIError) {
 
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return "", utils.InternalApiErr("failed to hash password", err)
+		return "", userStoreErr(name, err)
 	}
 
 	refreshQuery := `UPDATE users SET password = $1, updated_at = now() WHERE id = $2`
 	_, err = config.DbConnection.Exec(refreshQuery, passwordHash, user.ID)
 	if err != nil {
-		return "", utils.InternalApiErr("failed to update user in database", err)
+		return "", userStoreErr(name, err)
 	}
 
 	return password, nil
@@ -135,7 +142,7 @@ func DeleteUser(name string) *utils.APIError {
 	deleteQuery := `UPDATE users SET is_deleted=true WHERE id = $1`
 	_, err := config.DbConnection.Exec(deleteQuery, user.ID)
 	if err != nil {
-		return utils.InternalApiErr("failed to delete user from database", err)
+		return userStoreErr(name, err)
 	}
 
 	return nil
@@ -150,7 +157,7 @@ func GetWorkspace(name string) (string, error) {
 
 func CheckAuth(name, password string) *utils.APIError {
 	if name == "" || password == "" {
-		return utils.AuthApiErr("failed to get auth credentials")
+		return utils.AuthApiErr("Provide a username and password.")
 	}
 
 	user, apiErr := GetUser(name)
@@ -160,10 +167,10 @@ func CheckAuth(name, password string) *utils.APIError {
 
 	err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
 	if err != nil {
-		return utils.AuthApiErr("provided credentials not valid")
+		return utils.AuthApiErr("The username or password is incorrect.")
 	}
 	if !user.IsActive {
-		return utils.AuthApiErr("user deactivated, authorization not allowed")
+		return ErrUserDeactivated
 	}
 	return nil
 }

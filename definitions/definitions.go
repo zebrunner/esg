@@ -19,13 +19,13 @@ func RefreshTaskDefinitions(imagesArr []images.Image) error {
 	for _, img := range imagesArr {
 		envsList, err := buildEnvsFromImage(img)
 		if err != nil {
-			log.WithError(err).Error("Failed to build execution environments from images list")
+			log.WithError(err).Error("Failed to build execution environments for the images")
 			return err
 		}
 		for _, env := range envsList {
 			dbTaskDefinition, err := compareWithStoredTaskDefinition(env)
 			if err != nil {
-				log.WithError(err).WithField("family", env.TaskDefinitionFamily).Error("Couldn't create task defenition")
+				log.WithError(err).WithField("family", env.TaskDefinitionFamily).Error("Failed to create the task definition")
 				return err
 			}
 
@@ -35,7 +35,7 @@ func RefreshTaskDefinitions(imagesArr []images.Image) error {
 
 	err := definitionmap.WriteAll(hashRevisionMap)
 	if err != nil {
-		log.WithError(err).Error("Failed to add hashRevision map to redis")
+		log.WithError(err).Error("Failed to save task definitions in Redis")
 		return err
 	}
 
@@ -45,7 +45,7 @@ func RefreshTaskDefinitions(imagesArr []images.Image) error {
 func UpdateTaskDefinitions(imagesArr []images.Image) error {
 	err := definitionmap.ExpireAll(time.Hour + 30*time.Minute)
 	if err != nil {
-		log.WithError(err).Error("Failed to add expire old task definitions")
+		log.WithError(err).Error("Failed to expire old task definitions in Redis")
 		return err
 	}
 
@@ -63,7 +63,7 @@ func compareWithStoredTaskDefinition(env *environment.ExecutionEnvironment) (*db
 			return nil, err
 		}
 
-		l.Info("Creating new record")
+		l.Info("Creating a task definition")
 		taskDef, err := service.CreateTaskDefinition(ctx, env.ContainerDefinitions(), env.Volume(), env.TaskDefinitionFamily, env.TaskRoleArn)
 		if err != nil {
 			return nil, err
@@ -77,7 +77,7 @@ func compareWithStoredTaskDefinition(env *environment.ExecutionEnvironment) (*db
 			return nil, err
 		}
 	} else if newDbDefinititon.RegisterDefinitionHash != savedDbDefinition.RegisterDefinitionHash {
-		l.Debug("Updating definition record")
+		l.Info("Updating a task definition")
 		taskDef, err := service.CreateTaskDefinition(ctx, env.ContainerDefinitions(), env.Volume(), env.TaskDefinitionFamily, env.TaskRoleArn)
 		if err != nil {
 			return nil, err
@@ -91,7 +91,7 @@ func compareWithStoredTaskDefinition(env *environment.ExecutionEnvironment) (*db
 			return nil, err
 		}
 	} else {
-		l.Trace("Definition record is up-to-date")
+		l.Trace("Task definition is up to date")
 		newDbDefinititon.RevisionTag = savedDbDefinition.RevisionTag
 	}
 
@@ -103,7 +103,7 @@ func buildEnvsFromImage(image images.Image) ([]*environment.ExecutionEnvironment
 
 	capsList, err := image.GetMockCapabilities()
 	if err != nil {
-		l.WithError(err).Error("Failed to build capabilitites from image!")
+		l.WithError(err).Error("Failed to build capabilities for the image")
 		return nil, err
 	}
 

@@ -18,6 +18,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2 v1.68.4
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.4
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.4
+	github.com/aws/smithy-go v1.33.1
 	github.com/davegardnerisme/deephash v0.0.0-20210406090112-6d072427d830
 	github.com/gin-gonic/gin v1.13.0
 	github.com/google/uuid v1.6.0
@@ -43,7 +44,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/signin v1.16.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.4 // indirect
-	github.com/aws/smithy-go v1.33.1 // indirect
 	github.com/bytedance/gopkg v0.2.0 // indirect
 	github.com/bytedance/sonic v1.16.0 // indirect
 	github.com/bytedance/sonic/loader v0.5.3 // indirect

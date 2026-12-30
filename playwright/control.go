@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zebrunner/esg/environment/network"
+	"github.com/zebrunner/esg/utils"
 )
 
 const (
@@ -108,7 +109,7 @@ func WaitReady(ctx context.Context, net *network.NetworkConfiguration) (*State, 
 		if err != nil {
 			lastErr = err
 		} else {
-			lastErr = fmt.Errorf("browser is not ready. status=%s", state.Status)
+			lastErr = &utils.ClientError{Message: fmt.Sprintf("The Playwright container is running, but its browser is not ready (status: %s).", state.Status)}
 		}
 
 		select {
@@ -139,7 +140,7 @@ func health(ctx context.Context, net *network.NetworkConfiguration) (*State, err
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status code is %v", resp.StatusCode)
+		return nil, &utils.ClientError{Message: fmt.Sprintf("The Playwright container is running, but its health check returned HTTP %d.", resp.StatusCode)}
 	}
 
 	var state State

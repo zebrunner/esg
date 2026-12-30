@@ -227,6 +227,9 @@ func (c *Config) ParseLogLevel() logrus.Level {
 	case "trace":
 		return logrus.TraceLevel
 	default:
+		if c.LogLevel != "" {
+			logrus.WithField("logLevel", c.LogLevel).Warn("Unknown LOG_LEVEL, using debug")
+		}
 		return logrus.DebugLevel
 	}
 }

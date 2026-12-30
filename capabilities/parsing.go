@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/config"
 )
 
@@ -184,7 +183,7 @@ func validatePlatforms(allowedPlatforms ...string) func(interface{}) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("platform not allowed")
+		return fmt.Errorf("Invalid platformName capability. The platform is not supported.")
 	}
 }
 
@@ -318,7 +317,7 @@ func ParseRequestCapabilities(body io.ReadCloser) (*RequestCaps, *Capabilities, 
 	reqCaps := &RequestCaps{}
 	err := json.NewDecoder(body).Decode(reqCaps)
 	if err != nil {
-		return nil, nil, fmt.Errorf("bad json format: %v", err)
+		return nil, nil, fmt.Errorf("The request body is not valid JSON: %v", err)
 	}
 
 	err = reqCaps.processAllCapabilititesByFunc(unpackVendorOptions)
@@ -439,7 +438,6 @@ func (c *RequestCaps) GetContainerConfiguration() (*Capabilities, error) {
 		desiredCaps := RemovePrefix(c.DesiredCapabilities, "appium")
 		err := containerConfiguration.ParseRequestCaps(desiredCaps)
 		if err != nil {
-			log.WithError(err).Warn("Failed to map config")
 			return nil, err
 		}
 	}
@@ -448,7 +446,6 @@ func (c *RequestCaps) GetContainerConfiguration() (*Capabilities, error) {
 		amCaps := RemovePrefix(c.Capabilities.AlwaysMatch, "appium")
 		err := containerConfiguration.ParseRequestCaps(amCaps)
 		if err != nil {
-			log.WithError(err).Warn("Failed to map config")
 			return nil, err
 		}
 	}
@@ -457,7 +454,6 @@ func (c *RequestCaps) GetContainerConfiguration() (*Capabilities, error) {
 		caps := RemovePrefix(fmCaps, "appium")
 		err := containerConfiguration.ParseRequestCaps(caps)
 		if err != nil {
-			log.WithError(err).Warn("Failed to map config")
 			return nil, err
 		}
 	}

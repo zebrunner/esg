@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -26,7 +27,17 @@ const (
 	// TODO: delete as only all on-prem tenants will be upgraded
 	OLD_ABORT_API_PATH = "/api/reporting/api/project-test-runs/abort"
 	RETRY_COUNT        = 3
+
+	ExecutorFinishedMessage = "The test executor finished, but the launch was still open in Zebrunner, so ESG closed it. Check the executor log for details."
 )
+
+func responseText(resp *http.Response) string {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2000))
+	if err != nil {
+		return ""
+	}
+	return utils.Truncate(strings.TrimSpace(string(body)), 500)
+}
 
 func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 	//log.Info("Task:", task)
@@ -36,14 +47,11 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 		return
 	}
 
-	l := log.WithField(config.RouterUUID, cachedTask.RouterUUID).WithField(config.TaskIdKey, cachedTask.TaskId)
-	if cachedTask.SessionID != "" {
-		l = l.WithField(config.SessionIdKey, cachedTask.SessionID)
-	}
+	l := cachedTask.LogEntry()
 
 	requestUrl, err := url.ParseRequestURI(conf.ZebrunnerHost)
 	if err != nil {
-		log.WithError(err).Error("Failed to parse zebrunner base url")
+		l.WithError(err).Error("Zebrunner URL is invalid")
 		return
 	}
 
@@ -69,14 +77,10 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 			l = l.WithField("HealthAt", *cachedTask.HealthAt) //time
 		}
 
-		l.Warn("Unable to track resourse usage!")
+		l.Warn("Cannot report resource usage without session timing data")
 		return
 	}
 
-	l.Trace("StartedAt: ", *task.StartedAt)
-	l.Trace("StoppingAt: ", *task.StoppingAt)
-
-	l.Trace("HealthAt: ", *cachedTask.HealthAt)
 	startedAt := *task.StartedAt //local var needed to calculate difference via Sub(..)
 	stoppingAt := *task.StoppingAt
 
@@ -88,16 +92,20 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 		provisioningTime = 0 // case when generic task executed faster, than task's healthcheck and entity cache rewrite
 	}
 
-	l.Trace("provisioningSeconds: ", provisioningTime.Seconds())
 	l = l.WithField("provisioningSeconds", provisioningTime.Seconds())
 	netTime := int64(math.Ceil(duration.Seconds() - provisioningTime.Seconds()))
 	// if task completed before it was marked as healthy (case for generic tasks)
 	if netTime <= 0 {
 		// generic healthcheck Timeout: 10 second
 		// means that task could be executed in (0,10] interval (seconds)
-		l.WithField("netTime", netTime).Debug("Net time is smaller than 0")
 		netTime = 10
 	}
+	l.WithFields(log.Fields{
+		"startedAt":  startedAt,
+		"stoppingAt": stoppingAt,
+		"healthAt":   healthAt,
+		"netSeconds": netTime,
+	}).Debug("Calculated resource usage")
 	platformName := strings.ToLower(cachedTask.Capabilities.PlatformName.ToPrimitive())
 	if platformName == "" || platformName == "generic" || platformName == "any" {
 		platformName = "linux"
@@ -126,7 +134,6 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 		"taskId":    cachedTask.RouterUUID,
 		"sessionId": cachedTask.SessionID,
 	}
-	l.Trace("request body to track resources: ", requestBody)
 
 	body, err := json.Marshal(requestBody)
 	if err != nil {
@@ -135,32 +142,24 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 	}
 	req, err := http.NewRequest(http.MethodPost, requestUrl.String(), bytes.NewBuffer(body))
 	if err != nil {
-		l.WithError(err).Error("Failed to create request")
+		l.WithError(err).Error("Failed to create the resource usage request")
+		return
 	}
 	req.SetBasicAuth(conf.ZebrunnerIntegrationUser, conf.ZebrunnerIntegrationPassword)
 	req.Header.Add("Content-Type", "application/json")
-	l.Trace("req: ", req)
 
 	resp, err := utils.RetryOnSendFailure(http.DefaultClient, RETRY_COUNT, time.Millisecond*250)(req)
 	if err != nil {
-		l.WithError(err).Error("Failed to send request")
+		l.WithError(err).Error("Failed to send resource usage to Zebrunner")
 		return
 	}
 
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
-		data := map[string]interface{}{}
-		err = json.NewDecoder(resp.Body).Decode(&data)
-
-		if err != nil {
-			l.WithError(err).Error("Failed to track task resource usage")
-		}
-		l.WithFields(log.Fields{
-			"status":   resp.Status,
-			"response": data,
-		}).Error("Failed to track task resource usage!")
+		l.WithFields(log.Fields{"status": resp.StatusCode, "response": responseText(resp)}).Error("Zebrunner rejected the resource usage report")
 		return
 	} else {
-		l.WithField("request body", requestBody).Info("shape recorded")
+		l.WithField("durationSeconds", netTime).Info("Zebrunner recorded resource usage")
 	}
 }
 
@@ -172,7 +171,7 @@ func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
 		return
 	}
 
-	l := log.WithFields(log.Fields{config.RouterUUID: routerUUID, "comment": reason})
+	l := utils.WithLaunchUUID(log.WithFields(log.Fields{config.RouterUUID: routerUUID, "comment": reason}), launchUUID)
 
 	abortPath := ""
 	if config.Conf.OldAbortApi {
@@ -183,7 +182,7 @@ func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
 
 	requestUrl, err := url.ParseRequestURI(abortPath)
 	if err != nil {
-		l.WithError(err).Error("Failed to parse zebrunner base url")
+		l.WithError(err).Error("Zebrunner URL is invalid")
 		return
 	}
 
@@ -203,26 +202,22 @@ func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
 	}
 	req, err := http.NewRequest(http.MethodPost, requestUrl.String(), bytes.NewBuffer(body))
 	if err != nil {
-		l.WithError(err).Error("Failed to create request")
+		l.WithError(err).Error("Failed to create the launch abort request")
+		return
 	}
 	req.SetBasicAuth(conf.ZebrunnerIntegrationUser, conf.ZebrunnerIntegrationPassword)
 	req.Header.Add("Content-Type", "application/json")
 
-	l.Trace("req: ", req)
-
 	resp, err := utils.RetryOnSendFailure(http.DefaultClient, RETRY_COUNT, time.Millisecond*250)(req)
 	if err != nil {
-		l.WithError(err).Error("Failed to send request")
+		l.WithError(err).Error("Failed to send the launch abort to Zebrunner")
 		return
 	}
 
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		data := map[string]interface{}{}
-		l.WithFields(log.Fields{
-			"status":   resp.Status,
-			"response": data,
-		}).Error("Failed to abort launch!")
+		l.WithFields(log.Fields{"status": resp.StatusCode, "response": responseText(resp)}).Error("Zebrunner rejected the launch abort")
 	} else {
-		l.Debug("launch aborted")
+		l.Info("Zebrunner accepted the launch abort")
 	}
 }

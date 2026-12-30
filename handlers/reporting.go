@@ -100,13 +100,13 @@ func expandPlaywrightBrowsers(image imageDataModel) []imageDataModel {
 func Welcome(c *gin.Context) {
 	scalerVersion, err := utilsmap.ScalerVersion.Get()
 	if err != nil {
-		log.WithError(err).Trace("Failed to get scaler's version")
+		log.WithError(err).Debug("Scaler version is not available in Redis")
 		scalerVersion = "undefined"
 	}
 
 	taskDefVersion, err := utilsmap.TaskDefinitionsVersion.Get()
 	if err != nil {
-		log.WithError(err).Trace("Failed to get task-definition's version")
+		log.WithError(err).Debug("Task-definitions version is not available in Redis")
 		taskDefVersion = "undefined"
 	}
 
@@ -118,13 +118,13 @@ func Welcome(c *gin.Context) {
 func WelcomeWithInstallationRef(c *gin.Context) {
 	scalerVersion, err := utilsmap.ScalerVersion.Get()
 	if err != nil {
-		log.WithError(err).Trace("Failed to get scaler's version")
+		log.WithError(err).Debug("Scaler version is not available in Redis")
 		scalerVersion = "undefined"
 	}
 
 	taskDefVersion, err := utilsmap.TaskDefinitionsVersion.Get()
 	if err != nil {
-		log.WithError(err).Trace("Failed to get task-definition's version")
+		log.WithError(err).Debug("Task-definitions version is not available in Redis")
 		taskDefVersion = "undefined"
 	}
 

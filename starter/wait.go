@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -32,6 +33,8 @@ type waitRequest struct {
 	EssentialErrCh    chan error
 	NonEssentialErrCh chan error
 	ResponseCh        chan *ecsTypes.Task
+	lastStatus        atomic.Value
+	serverFoundAt     atomic.Pointer[time.Time]
 }
 
 type waitWorker struct {
@@ -84,17 +87,17 @@ func (w *waitWorker) start() {
 			}
 			output, err := svc.DescribeTasks(ctx, describeTasksInput)
 			if err != nil {
-				log.WithError(err).Error("RunningTaskWaiter: failed to describe tasks")
+				log.WithError(err).Error("Failed to get the status of starting tasks from ECS")
 				continue
 			}
 
 			if len(output.Failures) != 0 {
-				log.WithField("failures", output.Failures).Error("RunningTaskWaiter: failed to describe tasks")
+				log.WithField("failures", output.Failures).Error("Failed to get the status of starting tasks from ECS")
 				continue
 			}
 
 			if len(output.Tasks) == 0 {
-				log.Error("RunningTaskWaiter: failed to describe tasks. No tasks in response")
+				log.Error("ECS returned no status for starting tasks")
 				continue
 			}
 
@@ -108,28 +111,36 @@ func (w *waitWorker) start() {
 			l := log.WithField(config.TaskIdKey, taskId)
 			req, ok := w.requests[taskId]
 			if !ok {
-				l.Error("RunningTaskWaiter: described task was not found in requests map")
+				l.Error("ECS returned the status of an unexpected task")
 				continue
 			}
 
+			req.lastStatus.Store(aws.ToString(task.LastStatus))
+			if aws.ToString(task.LastStatus) != "PROVISIONING" {
+				now := time.Now()
+				req.serverFoundAt.CompareAndSwap(nil, &now)
+			}
 			if aws.ToString(task.LastStatus) == "STOPPED" {
 				// #860: Api tests are reexecuted several times
 				if strings.Contains(aws.ToString(task.TaskDefinitionArn), "generic") {
 					if ok, container := utils.IsTaskFinishedSuccessfully(task); ok {
-						l.Info("task already finished")
+						l.Info("Test executor finished before startup completed")
 						utils.SendToChanIfNotBlocked(req.ResponseCh, task)
 					} else {
-						l.Error("Generic task stopped: ", *task)
+						l.WithFields(utils.TaskStopFields(task)).Warn("Test executor stopped during startup")
 
-						if container.Reason != nil && strings.Contains(*container.Reason, "CannotPullContainerError") {
-							utils.SendToChanIfNotBlocked(req.EssentialErrCh, fmt.Errorf("%s", utils.GetContainerExitReason(container)))
+						failure := utils.DescribeTaskFailure(task)
+						if pullFailure := utils.FindPullFailure(task); pullFailure != nil {
+							failure.Cause = fmt.Errorf("%s", utils.GetContainerExitReason(pullFailure))
+							utils.SendToChanIfNotBlocked(req.EssentialErrCh, error(failure))
 						} else {
-							utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, fmt.Errorf("%s", utils.GetContainerExitReason(container)))
+							failure.Cause = fmt.Errorf("%s", utils.GetContainerExitReason(container))
+							utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, error(failure))
 						}
 					}
 				} else {
-					l.Error("Task stopped: ", *task)
-					utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, fmt.Errorf("task stopped with reason: %s", aws.ToString(task.StoppedReason)))
+					l.WithFields(utils.TaskStopFields(task)).Warn("Task stopped during startup")
+					utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, error(utils.DescribeTaskFailure(task)))
 				}
 
 				delete(w.requests, taskId)
@@ -143,7 +154,7 @@ func (w *waitWorker) start() {
 
 			switch task.HealthStatus {
 			case ecsTypes.HealthStatusUnhealthy:
-				l.Error("Task unhealthy: ", *task)
+				l.WithFields(utils.TaskStopFields(task)).Warn("Task failed its startup health check")
 
 				var essential error
 				for _, container := range task.Containers {
@@ -152,6 +163,11 @@ func (w *waitWorker) start() {
 						if container.Reason != nil {
 							essential = fmt.Errorf("%s. Reason: %s", essential, *container.Reason)
 						}
+						essential = &utils.ClientError{
+							Message:     "The network proxy (mitm) could not start. Check the mitmType and mitmArgs capabilities.",
+							Details:     essential.Error(),
+							ClientCause: true,
+						}
 						break
 					}
 				}
@@ -159,7 +175,7 @@ func (w *waitWorker) start() {
 				if essential != nil {
 					utils.SendToChanIfNotBlocked(req.EssentialErrCh, essential)
 				} else {
-					utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, fmt.Errorf("task unhealthy"))
+					utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, error(utils.DescribeTaskFailure(task)))
 				}
 
 				delete(w.requests, taskId)

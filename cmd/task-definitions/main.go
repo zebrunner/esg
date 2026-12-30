@@ -30,14 +30,14 @@ func environmentRefresh() error {
 	log.Info("Parsing images")
 	images, err := images.ListImages(config.Conf.ImageRepositories, config.Conf.ExcludeBrowsers)
 	if err != nil {
-		log.WithError(err).Error("failed to generate images")
+		log.WithError(err).Error("Failed to list browser images")
 		return err
 	}
 
 	log.Info("Refreshing task definitions")
 	err = definitions.RefreshTaskDefinitions(images)
 	if err != nil {
-		log.WithError(err).Error("failed to refresh task definitions")
+		log.WithError(err).Error("Failed to refresh task definitions")
 		return err
 	}
 
@@ -51,14 +51,14 @@ func environmentUpdate() error {
 	log.Info("Parsing images")
 	images, err := images.ListImages(config.Conf.ImageRepositories, config.Conf.ExcludeBrowsers)
 	if err != nil {
-		log.WithError(err).Error("failed to generate images")
+		log.WithError(err).Error("Failed to list browser images")
 		return err
 	}
 
 	log.Info("Updating task definitions")
 	err = definitions.UpdateTaskDefinitions(images)
 	if err != nil {
-		log.WithError(err).Error("failed to refresh task definitions")
+		log.WithError(err).Error("Failed to refresh task definitions")
 		return err
 	}
 
@@ -113,6 +113,7 @@ func main() {
 	environment.ResolveImageOverrides()
 
 	log.SetLevel(config.Conf.ParseLogLevel())
+	config.Conf.LogStartup("task-definitions")
 
 	ctx, cancel := context.WithTimeout(context.Background(), service.AwsCallTimeout)
 	defer cancel()
@@ -134,7 +135,7 @@ func main() {
 
 	err = utilsmap.TaskDefinitionsVersion.Set(config.Version)
 	if err != nil {
-		log.WithError(err).Error("Failed to set task-definitions version in cache")
+		log.WithError(err).Error("Failed to save the task-definitions version in Redis")
 	}
 
 	// create sigterm listener chan

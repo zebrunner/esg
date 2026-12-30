@@ -31,6 +31,7 @@ func InitRedisClusterConnection() error {
 
 	clusterInitDuration := time.Minute
 	clusterInitStartTime := time.Now()
+	waitReported := false
 	for {
 		_, err := RedisCluster.Ping(context.Background()).Result()
 		if err == nil {
@@ -38,20 +39,26 @@ func InitRedisClusterConnection() error {
 		}
 
 		if time.Since(clusterInitStartTime) > clusterInitDuration {
-			log.WithError(err).Error("Failed to ping redis cluster connection")
+			log.WithError(err).Error("Redis is not reachable, check ELASTIC_CACHE and network access")
 			return err
 		}
 
-		log.WithError(err).Trace("Redis cluster ping error, retrying...")
+		if !waitReported {
+			log.WithError(err).Warn("Redis is not reachable, retrying for 1 minute")
+			waitReported = true
+		} else {
+			log.WithError(err).Debug("Redis is not reachable, retrying")
+		}
 		RedisCluster.ReloadState(context.Background())
 		time.Sleep(time.Second)
 	}
 
+	waitReported = false
 	for {
 		res, err := RedisCluster.ClusterInfo(context.Background()).Result()
 		if strings.Contains(res, "cluster_state:ok") {
 			time.Sleep(5 * time.Second)
-			log.Debug("Redis cluster connection initialized")
+			log.Info("Connected to Redis")
 			break
 		}
 
@@ -60,11 +67,16 @@ func InitRedisClusterConnection() error {
 		}
 
 		if time.Since(clusterInitStartTime) > clusterInitDuration {
-			log.WithError(err).Error("Failed to init redis cluster")
+			log.WithError(err).Error("Redis cluster is not ready")
 			return err
 		}
 
-		log.WithError(err).Trace("Redis cluster init error, retrying...")
+		if !waitReported {
+			log.WithError(err).Warn("Redis cluster is not ready, retrying")
+			waitReported = true
+		} else {
+			log.WithError(err).Debug("Redis cluster is not ready, retrying")
+		}
 		time.Sleep(time.Second)
 	}
 
