@@ -323,7 +323,7 @@ func AbortTask(c *gin.Context) {
 }
 
 func executorEndMessage(current *mapper.Mapper, requested *mapper.Mapper) string {
-	if current != nil && current.Status == mapper.Stopped && current.StopReason != mapper.TaskFinished {
+	if current != nil && current.Status == mapper.Stopped && (current.StopReason != mapper.TaskFinished || current.StopDetails != "") {
 		return current.StopMessage()
 	}
 	if requested.TaskId == "" {
@@ -350,6 +350,11 @@ func stoppingMessage(m mapper.Mapper, task *ecsTypes.Task) string {
 	case ecsTypes.TaskStopCodeSpotInterruption, ecsTypes.TaskStopCodeTerminationNotice, ecsTypes.TaskStopCodeInfrastructureHealth:
 		return utils.DescribeTaskFailure(task).Message
 	}
+	for _, container := range task.Containers {
+		if aws.ToString(container.Name) == "clone" && aws.ToInt32(container.ExitCode) != 0 {
+			return utils.DescribeTaskFailure(task).Message
+		}
+	}
 	return zebrunner.ExecutorFinishedMessage
 }
 
@@ -372,6 +377,12 @@ func MarkAsFinished(c *gin.Context) {
 	}
 
 	go func() {
+		for i := 0; i < 30 && mapperEntity.TaskId == ""; i++ {
+			time.Sleep(time.Second)
+			if updated, err := mapper.Find(mapperEntity.RouterUUID); err == nil && updated.TaskId != "" {
+				m, mapperEntity = updated, updated
+			}
+		}
 		message := executorEndMessage(m, mapperEntity)
 		l.WithField("message", message).Debug("Test executor reported the end of its run")
 		zebrunner.AbortLaunch(mapperEntity.RouterUUID, mapperEntity.Workspace, mapperEntity.Capabilities.LaunchUUID.ToPrimitive(), utils.WithReference(message, mapperEntity.RouterUUID))

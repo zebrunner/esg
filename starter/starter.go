@@ -471,7 +471,10 @@ func (starter basicStarter) StartService(startupTime context.Context) (map[strin
 				exitError = essential
 			} else if me != nil && (me.StopReason == mapper.TaskAborted || me.StopReason == mapper.TaskFinished) {
 				starter.basis.MapperEntity.StopReason = me.StopReason
-				exitError = utils.CreationErr(fmt.Errorf("%s", me.StopMessage()))
+				if me.StopReason == mapper.TaskFinished && nonEssential != nil && phase.name == "task_startup" {
+					starter.basis.MapperEntity.StopDetails = phase.failure(nonEssential).Message
+				}
+				exitError = utils.CreationErr(fmt.Errorf("%s", starter.basis.MapperEntity.StopMessage()))
 			} else if starter.basis.Request.Context().Err() != nil {
 				starter.basis.MapperEntity.StopReason = mapper.TaskStartupFailure
 				exitError = utils.CreationErr(fmt.Errorf("Startup was canceled because the client disconnected."))
