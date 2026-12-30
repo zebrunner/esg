@@ -2,6 +2,7 @@ package starter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -243,6 +244,11 @@ func (s *startBasis) registerTaskPhase(ctx context.Context) (*utils.SeleniumErro
 		taskId := strings.Split(taskArn, "/")[2]
 		s.Log = s.Log.WithField(config.TaskIdKey, taskId)
 		s.MapperEntity.TaskId = taskId
+		if s.Env.Type == envtype.GENERIC {
+			if err := mapper.WriteStartingTask(s.MapperEntity.RouterUUID, taskId); err != nil {
+				s.Log.WithError(err).Warn("Failed to save the starting task in Redis")
+			}
+		}
 		s.Reply = map[string]interface{}{"taskId": s.MapperEntity.RouterUUID}
 		return nil, nil
 	}
@@ -417,7 +423,8 @@ func (starter genericStarter) StartService(startupTime context.Context) (map[str
 		_, startErr := basicStarter(starter).StartService(startupTime)
 
 		// abort launch if service startup returned error
-		if startErr != nil {
+		executorFinished := starter.basis.MapperEntity.StopReason == mapper.TaskFinished && starter.basis.MapperEntity.StopDetails == ""
+		if startErr != nil && !executorFinished {
 			zebrunner.AbortLaunch(starter.basis.MapperEntity.RouterUUID, starter.basis.MapperEntity.Workspace,
 				starter.basis.Env.Capabilities.LaunchUUID.ToPrimitive(), utils.WithReference(startErr.MainErr.Error(), starter.basis.MapperEntity.RouterUUID))
 		}
@@ -466,13 +473,15 @@ func (starter basicStarter) StartService(startupTime context.Context) (map[strin
 
 			me, _ := mapper.Find(starter.basis.MapperEntity.RouterUUID)
 			var exitError *utils.SeleniumError
-			if essential != nil {
+			executorFinished := me != nil && me.StopReason == mapper.TaskFinished
+			if essential != nil && !executorFinished {
 				starter.basis.MapperEntity.StopReason = mapper.TaskStartupFailure
 				exitError = essential
 			} else if me != nil && (me.StopReason == mapper.TaskAborted || me.StopReason == mapper.TaskFinished) {
 				starter.basis.MapperEntity.StopReason = me.StopReason
-				if me.StopReason == mapper.TaskFinished && nonEssential != nil && phase.name == "task_startup" {
-					starter.basis.MapperEntity.StopDetails = phase.failure(nonEssential).Message
+				var cloneFailure *utils.ClientError
+				if executorFinished && errors.As(nonEssential, &cloneFailure) && cloneFailure.CloneFailed {
+					starter.basis.MapperEntity.StopDetails = cloneFailure.Message
 				}
 				exitError = utils.CreationErr(fmt.Errorf("%s", starter.basis.MapperEntity.StopMessage()))
 			} else if starter.basis.Request.Context().Err() != nil {
@@ -486,7 +495,7 @@ func (starter basicStarter) StartService(startupTime context.Context) (map[strin
 				}
 				starter.basis.MapperEntity.StartupDuration = time.Since(starter.basis.ServiceStart)
 				starter.basis.MapperEntity.LogExecutionSummary(nil)
-				if essential == nil || startupTime.Err() == context.Canceled {
+				if essential == nil || executorFinished || startupTime.Err() == context.Canceled {
 					l.WithError(exitError).Info("Startup interrupted")
 				} else {
 					l.WithError(exitError).Error("Startup failed")

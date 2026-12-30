@@ -322,21 +322,32 @@ func AbortTask(c *gin.Context) {
 	c.JSON(http.StatusNoContent, gin.H{})
 }
 
-func executorEndMessage(current *mapper.Mapper, requested *mapper.Mapper) string {
-	if current != nil && current.Status == mapper.Stopped && (current.StopReason != mapper.TaskFinished || current.StopDetails != "") {
-		return current.StopMessage()
+func executorEndMessage(m mapper.Mapper) string {
+	if m.Status == mapper.Stopped && m.StopReason != mapper.TaskFinished {
+		return m.StopMessage()
 	}
-	if requested.TaskId == "" {
+	if m.TaskId == "" {
 		return zebrunner.ExecutorFinishedMessage
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	result, err := service.DescribeTask(ctx, requested.TaskId)
-	if err != nil || len(result.Tasks) == 0 {
-		return zebrunner.ExecutorFinishedMessage
+	message := zebrunner.ExecutorFinishedMessage
+	for {
+		result, err := service.DescribeTask(ctx, m.TaskId)
+		if err == nil && len(result.Tasks) != 0 {
+			message = stoppingMessage(m, &result.Tasks[0])
+			if utils.IsCloneResultKnown(&result.Tasks[0]) {
+				return message
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return message
+		case <-time.After(5 * time.Second):
+		}
 	}
-	return stoppingMessage(*requested, &result.Tasks[0])
 }
 
 func stoppingMessage(m mapper.Mapper, task *ecsTypes.Task) string {
@@ -350,10 +361,8 @@ func stoppingMessage(m mapper.Mapper, task *ecsTypes.Task) string {
 	case ecsTypes.TaskStopCodeSpotInterruption, ecsTypes.TaskStopCodeTerminationNotice, ecsTypes.TaskStopCodeInfrastructureHealth:
 		return utils.DescribeTaskFailure(task).Message
 	}
-	for _, container := range task.Containers {
-		if aws.ToString(container.Name) == "clone" && aws.ToInt32(container.ExitCode) != 0 {
-			return utils.DescribeTaskFailure(task).Message
-		}
+	if utils.IsCloneFailed(task) {
+		return utils.DescribeTaskFailure(task).Message
 	}
 	return zebrunner.ExecutorFinishedMessage
 }
@@ -366,25 +375,30 @@ func MarkAsFinished(c *gin.Context) {
 		l = l.WithField("workspace", mapperEntity.Workspace)
 	}
 
+	current := *mapperEntity
 	m, err := mapper.Find(mapperEntity.RouterUUID)
-	if err == nil && m.Status != mapper.Stopped {
-		mapperEntity.Status = mapper.Stopped
-		mapperEntity.StopReason = mapper.TaskFinished
-		err = mapper.Write(mapperEntity, -1)
-		if err != nil {
-			l.WithError(err).Error("Failed to save the finished task in Redis")
+	if err == nil {
+		current = *m
+		if m.Status != mapper.Stopped {
+			m.Status = mapper.Stopped
+			m.StopReason = mapper.TaskFinished
+			err = mapper.Write(m, -1)
+			if err != nil {
+				l.WithError(err).Error("Failed to save the finished task in Redis")
+			}
 		}
 	}
 
 	go func() {
-		for i := 0; i < 30 && mapperEntity.TaskId == ""; i++ {
-			time.Sleep(time.Second)
-			if updated, err := mapper.Find(mapperEntity.RouterUUID); err == nil && updated.TaskId != "" {
-				m, mapperEntity = updated, updated
+		if current.TaskId == "" {
+			taskId, err := mapper.FindStartingTask(current.RouterUUID)
+			if err != nil {
+				l.WithError(err).Warn("Failed to find the starting task in Redis")
 			}
+			current.TaskId = taskId
 		}
-		message := executorEndMessage(m, mapperEntity)
-		l.WithField("message", message).Debug("Test executor reported the end of its run")
+		message := executorEndMessage(current)
+		l.WithFields(log.Fields{config.TaskIdKey: current.TaskId, "message": message}).Debug("Test executor reported the end of its run")
 		zebrunner.AbortLaunch(mapperEntity.RouterUUID, mapperEntity.Workspace, mapperEntity.Capabilities.LaunchUUID.ToPrimitive(), utils.WithReference(message, mapperEntity.RouterUUID))
 	}()
 
