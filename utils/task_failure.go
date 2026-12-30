@@ -113,17 +113,13 @@ func FindExecutionFailure(task *ecsTypes.Task) *ClientError {
 	return nil
 }
 
-func IsExecutionResultKnown(task *ecsTypes.Task) bool {
+func IsCloneResultKnown(task *ecsTypes.Task) bool {
 	if aws.ToString(task.LastStatus) == "STOPPED" {
 		return true
 	}
-	if task.StopCode == "" {
-		return false
-	}
 	for _, container := range task.Containers {
-		name := aws.ToString(container.Name)
-		if (name == "clone" || name == "executor") && container.ExitCode == nil {
-			return false
+		if aws.ToString(container.Name) == "clone" {
+			return container.ExitCode != nil
 		}
 	}
 	return true

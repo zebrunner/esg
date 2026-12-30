@@ -334,20 +334,23 @@ func executorEndMessage(m mapper.Mapper) string {
 	defer cancel()
 	message := zebrunner.ExecutorFinishedMessage
 	for {
-		result, err := service.DescribeTask(ctx, m.TaskId)
-		if err == nil && len(result.Tasks) != 0 {
-			task := &result.Tasks[0]
-			message = stoppingMessage(m, task)
-			reason, _ := mapper.ParseStopReason(aws.ToString(task.StoppedReason))
-			if utils.IsExecutionResultKnown(task) && reason != mapper.TaskStartupFailure {
-				return message
-			}
+		describeCtx, cancelDescribe := context.WithTimeout(ctx, 5*time.Second)
+		result, err := service.DescribeTask(describeCtx, m.TaskId)
+		cancelDescribe()
+		if err != nil || len(result.Tasks) == 0 {
+			return message
+		}
+		task := &result.Tasks[0]
+		message = stoppingMessage(m, task)
+		reason, _ := mapper.ParseStopReason(aws.ToString(task.StoppedReason))
+		if utils.IsCloneResultKnown(task) && reason != mapper.TaskStartupFailure {
+			return message
 		}
 
 		select {
 		case <-ctx.Done():
 			return message
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Second):
 		}
 
 		if saved, err := mapper.Find(m.RouterUUID); err == nil && isStopReasonSaved(*saved) {

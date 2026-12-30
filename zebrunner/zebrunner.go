@@ -173,6 +173,14 @@ func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
 
 	l := utils.WithLaunchUUID(log.WithFields(log.Fields{config.RouterUUID: routerUUID, "comment": reason}), launchUUID)
 
+	owner, err := mapper.FindLaunchOwner(workspace, launchUUID)
+	if err != nil {
+		l.WithError(err).Warn("Failed to find the launch owner in Redis")
+	} else if owner != "" && owner != routerUUID {
+		l.WithField("launchOwner", owner).Info("Launch was started again, skipping the abort of its previous run")
+		return
+	}
+
 	abortPath := ""
 	if config.Conf.OldAbortApi {
 		abortPath = fmt.Sprintf("%s%s?ciRunId=%s", conf.ZebrunnerHost, OLD_ABORT_API_PATH, launchUUID)

@@ -391,6 +391,11 @@ func (starter genericStarter) StartService(startupTime context.Context) (map[str
 	GenericCtxWorker.append(starter.basis.MapperEntity.RouterUUID, genericCtx)
 	// override request context, as after response is sent, request context is canceled
 	starter.basis.Request = starter.basis.Request.WithContext(genericCtx)
+	if launchUUID := starter.basis.Env.Capabilities.LaunchUUID.ToPrimitive(); launchUUID != "" {
+		if err := mapper.WriteLaunchOwner(starter.basis.MapperEntity.Workspace, launchUUID, starter.basis.MapperEntity.RouterUUID); err != nil {
+			starter.basis.Log.WithError(err).Warn("Failed to save the launch owner in Redis")
+		}
+	}
 	go func() {
 		// create new task definition for generic task
 		started := time.Now()
