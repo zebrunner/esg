@@ -323,46 +323,60 @@ func AbortTask(c *gin.Context) {
 }
 
 func executorEndMessage(m mapper.Mapper) string {
-	if m.Status == mapper.Stopped && m.StopReason != mapper.TaskFinished {
+	if isStopReasonSaved(m) {
 		return m.StopMessage()
 	}
 	if m.TaskId == "" {
 		return zebrunner.ExecutorFinishedMessage
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	message := zebrunner.ExecutorFinishedMessage
 	for {
-		result, err := service.DescribeTask(ctx, m.TaskId)
-		if err == nil && len(result.Tasks) != 0 {
-			message = stoppingMessage(m, &result.Tasks[0])
-			if utils.IsCloneResultKnown(&result.Tasks[0]) {
-				return message
-			}
+		describeCtx, cancelDescribe := context.WithTimeout(ctx, 5*time.Second)
+		result, err := service.DescribeTask(describeCtx, m.TaskId)
+		cancelDescribe()
+		if err != nil || len(result.Tasks) == 0 {
+			return message
+		}
+		task := &result.Tasks[0]
+		message = stoppingMessage(m, task)
+		reason, _ := mapper.ParseStopReason(aws.ToString(task.StoppedReason))
+		if utils.IsCloneResultKnown(task) && reason != mapper.TaskStartupFailure {
+			return message
 		}
 
 		select {
 		case <-ctx.Done():
 			return message
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Second):
+		}
+
+		if saved, err := mapper.Find(m.RouterUUID); err == nil && isStopReasonSaved(*saved) {
+			return saved.StopMessage()
 		}
 	}
 }
 
+func isStopReasonSaved(m mapper.Mapper) bool {
+	return m.Status == mapper.Stopped && (m.StopReason != mapper.TaskFinished || m.StopDetails != "")
+}
+
 func stoppingMessage(m mapper.Mapper, task *ecsTypes.Task) string {
-	switch task.StopCode {
-	case ecsTypes.TaskStopCodeUserInitiated:
+	if task.StopCode == ecsTypes.TaskStopCodeUserInitiated {
 		if reason, ok := mapper.ParseStopReason(aws.ToString(task.StoppedReason)); ok {
 			m.StopReason = reason
 			return m.StopMessage()
 		}
-		return utils.DescribeTaskFailure(task).Message
-	case ecsTypes.TaskStopCodeSpotInterruption, ecsTypes.TaskStopCodeTerminationNotice, ecsTypes.TaskStopCodeInfrastructureHealth:
-		return utils.DescribeTaskFailure(task).Message
+		if aws.ToString(task.StoppedReason) == string(mapper.TaskFinished) {
+			finished := *task
+			finished.StopCode = ecsTypes.TaskStopCodeEssentialContainerExited
+			task = &finished
+		}
 	}
-	if utils.IsCloneFailed(task) {
-		return utils.DescribeTaskFailure(task).Message
+	if failure := utils.FindExecutionFailure(task); failure != nil {
+		return failure.Message
 	}
 	return zebrunner.ExecutorFinishedMessage
 }

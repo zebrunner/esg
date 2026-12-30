@@ -32,6 +32,7 @@ const (
 const (
 	startingTaskPrefix = "starting-task:"
 	startingTaskTTL    = time.Hour
+	launchOwnerPrefix  = "launch-owner:"
 )
 
 type StoppedReason string
@@ -292,6 +293,18 @@ func FindStartingTask(routerUUID string) (string, error) {
 		return "", nil
 	}
 	return taskId, err
+}
+
+func WriteLaunchOwner(workspace, launchUUID, routerUUID string) error {
+	return config.RedisCluster.Set(context.Background(), launchOwnerPrefix+workspace+":"+launchUUID, routerUUID, config.Conf.MaxTimeout+time.Hour).Err()
+}
+
+func FindLaunchOwner(workspace, launchUUID string) (string, error) {
+	routerUUID, err := config.RedisCluster.Get(context.Background(), launchOwnerPrefix+workspace+":"+launchUUID).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return routerUUID, err
 }
 
 // Find returns the session that owns uuid, following a child session id to the record holding the task.

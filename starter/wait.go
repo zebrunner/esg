@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	log "github.com/sirupsen/logrus"
+	"github.com/zebrunner/esg/cachemaps/mapper"
 	"github.com/zebrunner/esg/config"
 	"github.com/zebrunner/esg/service"
 	"github.com/zebrunner/esg/utils"
@@ -119,6 +120,13 @@ func (w *waitWorker) start() {
 			if aws.ToString(task.LastStatus) != "PROVISIONING" {
 				now := time.Now()
 				req.serverFoundAt.CompareAndSwap(nil, &now)
+			}
+			_, stoppedByEsg := mapper.ParseStopReason(aws.ToString(task.StoppedReason))
+			if strings.Contains(aws.ToString(task.TaskDefinitionArn), "generic") && task.StopCode == ecsTypes.TaskStopCodeUserInitiated && !stoppedByEsg {
+				l.WithFields(utils.TaskStopFields(task)).Warn("Test executor was stopped in AWS during startup")
+				utils.SendToChanIfNotBlocked(req.EssentialErrCh, error(utils.DescribeTaskFailure(task)))
+				delete(w.requests, taskId)
+				continue
 			}
 			if aws.ToString(task.LastStatus) == "STOPPED" {
 				// #860: Api tests are reexecuted several times
