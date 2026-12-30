@@ -45,18 +45,18 @@ func CreateUser(name string) (string, *utils.APIError) {
 
 	pwd, err := generatePassword()
 	if err != nil {
-		return "", utils.UnknownApiErr(fmt.Sprintf("Could not generate password for user '%s': %s", name, err.Error()))
+		return "", utils.InternalApiErr("failed to generate password", err)
 	}
 
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
 	if err != nil {
-		return "", utils.UnknownApiErr(err.Error())
+		return "", utils.InternalApiErr("failed to hash password", err)
 	}
 
 	createQuery := `INSERT INTO users (name, password) VALUES ($1, $2)`
 	_, err = config.DbConnection.Exec(createQuery, name, string(passwordHash))
 	if err != nil {
-		return "", utils.UnknownApiErr(err.Error())
+		return "", utils.InternalApiErr("failed to save user to database", err)
 	}
 
 	log.WithField("user", name).Debug("User created successfully")
@@ -73,7 +73,7 @@ func GetUser(name string) (*User, *utils.APIError) {
 		if err == pgx.ErrNoRows || err == sql.ErrNoRows {
 			return nil, utils.NotFoundApiErr(fmt.Sprintf("user with name %s not found", name))
 		} else {
-			return nil, utils.UnknownApiErr(err.Error())
+			return nil, utils.InternalApiErr("failed to read user from database", err)
 		}
 	}
 
@@ -89,7 +89,7 @@ func ActivationUser(name string, isActive bool) *utils.APIError {
 	invalidateQuery := `UPDATE users SET is_active = $1, updated_at = now() WHERE users.id = $2`
 	_, err := config.DbConnection.Exec(invalidateQuery, isActive, user.ID)
 	if err != nil {
-		return utils.UnknownApiErr(err.Error())
+		return utils.InternalApiErr("failed to update user in database", err)
 	}
 
 	return nil
@@ -106,7 +106,7 @@ func RefreshToken(name string, pwd *string) (string, *utils.APIError) {
 		var err error
 		password, err = generatePassword()
 		if err != nil {
-			return "", utils.UnknownApiErr(err.Error())
+			return "", utils.InternalApiErr("failed to generate password", err)
 		}
 	} else {
 		password = *pwd
@@ -114,13 +114,13 @@ func RefreshToken(name string, pwd *string) (string, *utils.APIError) {
 
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return "", utils.UnknownApiErr(err.Error())
+		return "", utils.InternalApiErr("failed to hash password", err)
 	}
 
 	refreshQuery := `UPDATE users SET password = $1, updated_at = now() WHERE id = $2`
 	_, err = config.DbConnection.Exec(refreshQuery, passwordHash, user.ID)
 	if err != nil {
-		return "", utils.UnknownApiErr(err.Error())
+		return "", utils.InternalApiErr("failed to update user in database", err)
 	}
 
 	return password, nil
@@ -135,7 +135,7 @@ func DeleteUser(name string) *utils.APIError {
 	deleteQuery := `UPDATE users SET is_deleted=true WHERE id = $1`
 	_, err := config.DbConnection.Exec(deleteQuery, user.ID)
 	if err != nil {
-		return utils.UnknownApiErr(err.Error())
+		return utils.InternalApiErr("failed to delete user from database", err)
 	}
 
 	return nil

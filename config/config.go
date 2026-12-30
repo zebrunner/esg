@@ -98,6 +98,10 @@ type Config struct {
 	EcsTaskDefinitionTags utils.TagMap
 
 	RootCACert string
+
+	TrustedProxies string
+
+	LogUnknownRoutes bool
 }
 
 func init() {
@@ -168,7 +172,31 @@ func init() {
 	flag.Var(&Conf.EcsTaskTags, "ecs-task-tags", "Tags to apply to ECS tasks (RunTask) in key=value,key=value format")
 	flag.Var(&Conf.EcsTaskDefinitionTags, "ecs-task-definition-tags", "Tags to apply to ECS task definitions in key=value,key=value format. If 'Name' is not provided, defaults to family:revision")
 
+	flag.StringVar(&Conf.TrustedProxies, "trusted-proxies", "", "Comma-separated CIDRs of proxies allowed to set X-Forwarded-For, such as the load balancer subnets. If empty, X-Forwarded-For is trusted from every source")
+	flag.BoolVar(&Conf.LogUnknownRoutes, "log-unknown-routes", false, "Log requests to unknown routes as scanner_probe or unknown_route security events")
 	flag.StringVar(&Conf.RootCACert, "root-ca-cert", "", "Default base64-encoded PEM CA certificate injected into browser containers. Can be overridden per-session via zebrunner:options.rootCACert capability")
+}
+
+func LoadSecretsFromEnv() {
+	secrets := map[string]struct {
+		env    string
+		target *string
+	}{
+		"db-connection":                  {"DATABASE", &Conf.DbConnectionString},
+		"aws-secret-access-key":          {"AWS_SECRET_ACCESS_KEY", &Conf.AwsSecretAccessKey},
+		"s3-aws-secret-access-key":       {"S3_AWS_SECRET_ACCESS_KEY", &Conf.S3AwsSecretAccessKey},
+		"zebrunner-integration-password": {"ZEBRUNNER_INTEGRATION_PASSWORD", &Conf.ZebrunnerIntegrationPassword},
+	}
+
+	flag.Visit(func(f *flag.Flag) {
+		delete(secrets, f.Name)
+	})
+
+	for _, secret := range secrets {
+		if value := os.Getenv(secret.env); value != "" {
+			*secret.target = value
+		}
+	}
 }
 
 // When static credentials are provided, IMDS calls should be skipped.

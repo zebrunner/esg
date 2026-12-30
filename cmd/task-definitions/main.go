@@ -108,6 +108,7 @@ func main() {
 	}()
 
 	flag.Parse()
+	config.LoadSecretsFromEnv()
 
 	environment.ResolveImageOverrides()
 

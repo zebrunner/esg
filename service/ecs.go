@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -27,6 +28,8 @@ const (
 
 var (
 	progressivePause utils.ProgressivePause
+
+	ErrArtifactNotFound = errors.New("artifact not found")
 )
 
 func init() {
@@ -227,7 +230,7 @@ func GeneratePreSignedURL(ctx context.Context, key string) (string, error) {
 		return "", err
 	}
 	if aws.ToInt32(res.KeyCount) == 0 {
-		return "", fmt.Errorf("the specified key does not exist: %s", key)
+		return "", fmt.Errorf("%w: %s", ErrArtifactNotFound, key)
 	}
 
 	presignClient := s3.NewPresignClient(s3Svc)
