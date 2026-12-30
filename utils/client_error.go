@@ -18,6 +18,7 @@ type ClientError struct {
 	Details     string
 	Cause       error
 	ClientCause bool
+	CloneFailed bool
 }
 
 func (e *ClientError) Error() string {

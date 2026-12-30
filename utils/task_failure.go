@@ -68,6 +68,7 @@ func DescribeTaskFailure(task *ecsTypes.Task) *ClientError {
 					Message:     describeExit(name, *container.ExitCode),
 					Details:     fmt.Sprintf("The %s container stopped with exit code %d.", name, *container.ExitCode) + detailsSuffix("AWS reason", aws.ToString(container.Reason)),
 					ClientCause: true,
+					CloneFailed: name == "clone",
 				}
 			}
 		}
@@ -86,6 +87,27 @@ func DescribeTaskFailure(task *ecsTypes.Task) *ClientError {
 		details = append(details, "The run stopped for an unknown reason."+detailsSuffix("AWS reason", stoppedReason))
 	}
 	return &ClientError{Message: "The run stopped unexpectedly.", Details: strings.Join(details, " ")}
+}
+
+func IsCloneFailed(task *ecsTypes.Task) bool {
+	for _, container := range task.Containers {
+		if aws.ToString(container.Name) == "clone" {
+			return aws.ToInt32(container.ExitCode) != 0
+		}
+	}
+	return false
+}
+
+func IsCloneResultKnown(task *ecsTypes.Task) bool {
+	if aws.ToString(task.LastStatus) == "STOPPED" {
+		return true
+	}
+	for _, container := range task.Containers {
+		if aws.ToString(container.Name) == "clone" {
+			return container.ExitCode != nil
+		}
+	}
+	return true
 }
 
 func clientContainerName(name string) string {

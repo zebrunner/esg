@@ -29,6 +29,11 @@ const (
 	Stopped
 )
 
+const (
+	startingTaskPrefix = "starting-task:"
+	startingTaskTTL    = time.Hour
+)
+
 type StoppedReason string
 
 const (
@@ -117,6 +122,9 @@ func (m *Mapper) LogExecutionSummary(task *ecsTypes.Task) {
 		if version := m.Capabilities.PlaywrightVersion.ToPrimitive(); version != "" {
 			fields["playwrightVersion"] = version
 		}
+	}
+	if m.StopDetails != "" {
+		fields["stopDetails"] = m.StopDetails
 	}
 	l := m.LogEntry().WithFields(fields)
 	if task != nil {
@@ -272,6 +280,18 @@ func UpdateAccessedAt(routerUUID string, accessedAt time.Time) (bool, error) {
 	}
 
 	return err == nil, err
+}
+
+func WriteStartingTask(routerUUID, taskId string) error {
+	return config.RedisCluster.Set(context.Background(), startingTaskPrefix+routerUUID, taskId, startingTaskTTL).Err()
+}
+
+func FindStartingTask(routerUUID string) (string, error) {
+	taskId, err := config.RedisCluster.Get(context.Background(), startingTaskPrefix+routerUUID).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return taskId, err
 }
 
 // Find returns the session that owns uuid, following a child session id to the record holding the task.
