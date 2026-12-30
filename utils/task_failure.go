@@ -54,6 +54,14 @@ func DescribeTaskFailure(task *ecsTypes.Task) *ClientError {
 		}
 	}
 
+	for _, container := range task.Containers {
+		reason := aws.ToString(container.Reason)
+		if strings.Contains(reason, "CannotStartContainer") || strings.Contains(reason, "CannotCreateContainer") {
+			message := fmt.Sprintf("The %s container could not start.", clientContainerName(aws.ToString(container.Name)))
+			return &ClientError{Message: message, Details: message + detailsSuffix("AWS reason", reason), ClientCause: true}
+		}
+	}
+
 	if task.StopCode == ecsTypes.TaskStopCodeUserInitiated {
 		return &ClientError{
 			Message: "The run was stopped before it finished.",
@@ -89,22 +97,33 @@ func DescribeTaskFailure(task *ecsTypes.Task) *ClientError {
 	return &ClientError{Message: "The run stopped unexpectedly.", Details: strings.Join(details, " ")}
 }
 
-func IsCloneFailed(task *ecsTypes.Task) bool {
+func FindExecutionFailure(task *ecsTypes.Task) *ClientError {
+	switch task.StopCode {
+	case ecsTypes.TaskStopCodeUserInitiated, ecsTypes.TaskStopCodeSpotInterruption,
+		ecsTypes.TaskStopCodeTerminationNotice, ecsTypes.TaskStopCodeInfrastructureHealth:
+		return DescribeTaskFailure(task)
+	}
 	for _, container := range task.Containers {
-		if aws.ToString(container.Name) == "clone" {
-			return aws.ToInt32(container.ExitCode) != 0
+		cloneFailed := aws.ToString(container.Name) == "clone" && aws.ToInt32(container.ExitCode) != 0
+		outOfMemory := aws.ToString(container.Name) == "executor" && strings.Contains(aws.ToString(container.Reason), "OutOfMemory")
+		if cloneFailed || outOfMemory {
+			return DescribeTaskFailure(task)
 		}
 	}
-	return false
+	return nil
 }
 
-func IsCloneResultKnown(task *ecsTypes.Task) bool {
+func IsExecutionResultKnown(task *ecsTypes.Task) bool {
 	if aws.ToString(task.LastStatus) == "STOPPED" {
 		return true
 	}
+	if task.StopCode == "" {
+		return false
+	}
 	for _, container := range task.Containers {
-		if aws.ToString(container.Name) == "clone" {
-			return container.ExitCode != nil
+		name := aws.ToString(container.Name)
+		if (name == "clone" || name == "executor") && container.ExitCode == nil {
+			return false
 		}
 	}
 	return true
