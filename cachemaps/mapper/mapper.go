@@ -282,7 +282,6 @@ func UpdateAccessedAt(routerUUID string, accessedAt time.Time) (bool, error) {
 	return err == nil, err
 }
 
-// Find returns the session that owns uuid, following a child session id to the record holding the task.
 func WriteStartingTask(routerUUID, taskId string) error {
 	return config.RedisCluster.Set(context.Background(), startingTaskPrefix+routerUUID, taskId, startingTaskTTL).Err()
 }
@@ -295,6 +294,7 @@ func FindStartingTask(routerUUID string) (string, error) {
 	return taskId, err
 }
 
+// Find returns the session that owns uuid, following a child session id to the record holding the task.
 func Find(uuid string) (*Mapper, error) {
 	entity, err := findExact(uuid)
 	if err != nil {
