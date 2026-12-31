@@ -24,10 +24,7 @@ import (
 
 const (
 	zebrunnerPublicRegistry = "zebrunner"
-	autoUpdateSuffix        = "-auto-update"
 )
-
-var reportedRepositories sync.Map
 
 type Image struct {
 	RepositoryName string
@@ -335,29 +332,6 @@ func splitRegistryAndRepositories(registry string) (regAlly string, repositories
 	return
 }
 
-func replaceAutoUpdateRepositories(repositories []string, useDefault bool) []string {
-	result := make([]string, 0, len(repositories))
-	for _, repository := range repositories {
-		defaultRepository, isAutoUpdate := strings.CutSuffix(repository, autoUpdateSuffix)
-		if !isAutoUpdate {
-			result = append(result, repository)
-			continue
-		}
-
-		action := "skipping it"
-		if useDefault {
-			action = "using " + defaultRepository
-		}
-		if _, reported := reportedRepositories.LoadOrStore(repository, true); !reported {
-			log.WithField("repository", repository).Warnf("Auto-update repositories are not supported, %s. Remove it from IMAGE_REPOSITORIES", action)
-		}
-		if useDefault && !slices.Contains(repositories, defaultRepository) {
-			result = append(result, defaultRepository)
-		}
-	}
-	return result
-}
-
 func ListImages(imageRepositories string, rules string) ([]Image, error) {
 	imgsCh := make(chan []Image)
 	errCh := make(chan error)
@@ -370,14 +344,8 @@ func ListImages(imageRepositories string, rules string) ([]Image, error) {
 			return nil, err
 		}
 
-		isPublic := strings.ToLower(registryId) == zebrunnerPublicRegistry
-		repositories = replaceAutoUpdateRepositories(repositories, isPublic)
-		if len(repositories) == 0 {
-			continue
-		}
-
 		wg.Add(1)
-		if isPublic {
+		if strings.ToLower(registryId) == zebrunnerPublicRegistry {
 			go buildImagesFromPublic(&wg, repositories, imgsCh, errCh)
 		} else {
 			go buildImagesFromPrivate(&wg, registryId, repositories, imgsCh, errCh)
