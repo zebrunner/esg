@@ -24,21 +24,6 @@ Suitable for personal usage and in big clusters:
 * **Browser consumption API** working out of the box
 * Fully **isolated** and **reproducible** environment
 
-### Configuration
-
-Set these environment variables on the ESG containers. All of them are optional.
-
-| Variable | Containers | Description |
-| --- | --- | --- |
-| `S3_ARTIFACT_TAGS` | router, task-definitions | Tags for uploaded artifacts in `key=value,key=value` format, without spaces. Requires `S3_ARTIFACT_TAG_FILES`. |
-| `S3_ARTIFACT_TAG_FILES` | router, task-definitions | Files to tag: `all` or exact file names separated by commas, such as `video.mp4,session.log`. If empty, no files are tagged. |
-| `TRUSTED_PROXIES` | router | Load balancer CIDRs, separated by commas, that can set `X-Forwarded-For`. If set, ESG limits failed logins by IP address. If empty, ESG trusts the header from every source and limits failed logins by username. |
-| `LOG_UNKNOWN_ROUTES` | router | Set to `true` to log requests to unknown routes as security events. |
-| `LOG_LEVEL` | router, scaler, task-definitions | Log level. The default is `info`. |
-| `API_ACCESS_KEY` | router | Password of the `root` user for the admin API (`/api`). If empty, the admin API is disabled. |
-
-S3 artifact tags require uploader `3.6.3` or later and the `s3:PutObjectTagging` permission. The Windows uploader `1.1-win` does not support them.
-
 ### Documentation
 
 #### Infrastructure Setup
