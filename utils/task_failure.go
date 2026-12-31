@@ -64,8 +64,8 @@ func DescribeTaskFailure(task *ecsTypes.Task) *ClientError {
 
 	if task.StopCode == ecsTypes.TaskStopCodeUserInitiated {
 		return &ClientError{
-			Message: "Run was stopped in AWS.",
-			Details: "Run was stopped in AWS." + detailsSuffix("AWS reason", stoppedReason),
+			Message: "Run was stopped before it finished.",
+			Details: "Run was stopped before it finished." + detailsSuffix("Stopped in AWS", stoppedReason),
 		}
 	}
 

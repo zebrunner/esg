@@ -90,7 +90,9 @@ func (seErr *SeleniumError) Message(enableDebug bool) string {
 		return message
 	}
 	for _, info := range seErr.DebugInfo {
-		if !strings.Contains(message, strings.TrimSuffix(info, ".")) {
+		if strings.HasPrefix(info, strings.TrimSuffix(message, ".")) {
+			message = info
+		} else if !strings.Contains(message, strings.TrimSuffix(info, ".")) {
 			message = strings.TrimSuffix(message, ".") + ". " + info
 		}
 	}

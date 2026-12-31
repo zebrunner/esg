@@ -27,6 +27,8 @@ const (
 	autoUpdateSuffix        = "-auto-update"
 )
 
+var reportedRepositories sync.Map
+
 type Image struct {
 	RepositoryName string
 	BrowserName    string
@@ -342,13 +344,14 @@ func replaceAutoUpdateRepositories(repositories []string, useDefault bool) []str
 			continue
 		}
 
-		l := log.WithField("repository", repository)
-		if !useDefault {
-			l.Warn("Auto-update repositories are not supported, skipping it. Remove it from IMAGE_REPOSITORIES")
-			continue
+		action := "skipping it"
+		if useDefault {
+			action = "using " + defaultRepository
 		}
-		l.Warnf("Auto-update repositories are not supported, using %s. Remove it from IMAGE_REPOSITORIES", defaultRepository)
-		if !slices.Contains(repositories, defaultRepository) {
+		if _, reported := reportedRepositories.LoadOrStore(repository, true); !reported {
+			log.WithField("repository", repository).Warnf("Auto-update repositories are not supported, %s. Remove it from IMAGE_REPOSITORIES", action)
+		}
+		if useDefault && !slices.Contains(repositories, defaultRepository) {
 			result = append(result, defaultRepository)
 		}
 	}

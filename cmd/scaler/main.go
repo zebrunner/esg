@@ -382,7 +382,7 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 					if cachedTask.ReadyAt != nil {
 						cachedTask.LogExecutionSummary(task)
 					}
-					if isTestExecutor(*cachedTask) && cachedTask.StopReason == mapper.TaskFinished {
+					if isTestExecutor(*cachedTask) && cachedTask.StopReason == mapper.TaskFinished && cachedTask.StopDetails == "" {
 						logExecutorResult(cachedTask, task)
 					}
 					if cachedTask.StopReason == mapper.TaskCrashed {
