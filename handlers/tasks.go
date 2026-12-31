@@ -62,7 +62,7 @@ func Create(c *gin.Context) {
 	}
 	l = l.WithField("user", user)
 
-	if loginlimiter.Blocked(c.Request.Context(), remote, user) {
+	if loginlimiter.Blocked(c.Request.Context(), user) {
 		cancel()
 		securityLog(c, EventLoginRateLimited).WithField("user", user).Warn("Too many failed login attempts on session creation")
 		c.Error(utils.TooManyRequestsErr(fmt.Errorf("Too many failed login attempts. Try again later."))).SetType(gin.ErrorTypePublic)
@@ -80,7 +80,7 @@ func Create(c *gin.Context) {
 			"user":       user,
 			referenceKey: utils.Reference(requestReference(c)),
 		}).Warn("User authentication failed")
-		loginlimiter.RecordFailure(c.Request.Context(), remote, user)
+		loginlimiter.RecordFailure(c.Request.Context(), user)
 		c.Error(utils.AuthErr(fmt.Errorf("%s", loginFailureMessage(apiErr)))).SetType(gin.ErrorTypePublic)
 		return
 	}

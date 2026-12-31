@@ -483,7 +483,7 @@ func main() {
 	}()
 
 	flag.Parse()
-	config.LoadSecretsFromEnv()
+	config.LoadFromEnv()
 
 	log.SetLevel(config.Conf.ParseLogLevel())
 	config.Conf.LogStartup("scaler")

@@ -357,7 +357,7 @@ func APIAuthentication(c *gin.Context) {
 		return
 	}
 
-	if loginlimiter.Blocked(c.Request.Context(), c.ClientIP(), username) {
+	if loginlimiter.Blocked(c.Request.Context(), username) {
 		securityLog(c, EventLoginRateLimited).WithField("user", username).Warn("Too many failed login attempts")
 
 		c.Error(utils.TooManyRequestsApiErr("Too many failed login attempts. Try again later.")).SetType(gin.ErrorTypePublic)
@@ -372,7 +372,7 @@ func APIAuthentication(c *gin.Context) {
 		} else {
 			securityLog(c, EventLoginFailed).WithError(apiErr).WithField("user", username).Warn("Failed to authenticate user")
 
-			loginlimiter.RecordFailure(c.Request.Context(), c.ClientIP(), username)
+			loginlimiter.RecordFailure(c.Request.Context(), username)
 			c.Error(utils.AuthApiErr(loginFailureMessage(apiErr))).SetType(gin.ErrorTypePublic)
 		}
 		c.Abort()
