@@ -38,7 +38,7 @@ func GetCapacityProviderTasks(ctx context.Context, svc *ecs.Client, capacityProv
 		}
 		describeTasksResult, err := svc.DescribeTasks(ctx, describeTasksInput)
 		if err != nil {
-			log.WithError(err).Warn("Failed to get all tasks. Only partial results returned")
+			log.WithError(err).Warn("Failed to list all ECS tasks, using partial results")
 			break
 		}
 
@@ -82,7 +82,7 @@ func GetTasksByTaskIds(ctx context.Context, taskIds []string, svc *ecs.Client) [
 		}
 		output, err := svc.DescribeTasks(ctx, describeTasksInput)
 		if err != nil {
-			log.WithError(err).Error("Failed to describe tasks!")
+			log.WithError(err).Error("Failed to get tasks from ECS")
 			continue
 		}
 		tasks = append(tasks, output.Tasks...)
@@ -125,12 +125,11 @@ func DescribeContainerInstances(ctx context.Context, containerInstanceIds []stri
 
 		describeResult, err := svc.DescribeContainerInstances(ctx, describeInput)
 		if err != nil {
-			log.WithField("describeResult", describeResult).WithField("error", err).Error("Failed to DescribeContainerInstances!")
+			log.WithError(err).Error("Failed to get container instances from ECS")
 			return nil, err
 		}
 
 		if len(describeResult.Failures) != 0 {
-			log.Error("Found failure in DescribeContainerInstances operation")
 			for _, failure := range describeResult.Failures {
 				l := log.NewEntry(log.StandardLogger())
 				if failure.Arn != nil {
@@ -142,7 +141,7 @@ func DescribeContainerInstances(ctx context.Context, containerInstanceIds []stri
 				if failure.Detail != nil {
 					l = l.WithField("Detail", *failure.Detail)
 				}
-				l.Error("Failure in DescribeContainerInstances")
+				l.Error("ECS could not describe a container instance")
 			}
 		}
 
@@ -184,7 +183,7 @@ func DescribeInstances(ctx context.Context, ec2InstanceIds []string, ec2Svc *ec2
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			log.WithField("error", err).Error("Failed to DescribeInstances!")
+			log.WithField("error", err).Error("Failed to get EC2 instances")
 			return nil, err
 		}
 
@@ -209,7 +208,7 @@ func DescribeInstancesByAsgName(ctx context.Context, asgName string, ec2Svc *ec2
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			log.WithField("error", err).Error("Failed to DescribeInstances!")
+			log.WithField("error", err).Error("Failed to get EC2 instances")
 			return nil, err
 		}
 
@@ -232,7 +231,7 @@ func DescribeInstancesStatus(ctx context.Context, ec2InstanceIds []string, ec2Sv
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			log.WithField("error", err).Error("Failed to DescribeInstancesStatus!")
+			log.WithField("error", err).Error("Failed to get EC2 instance health")
 			return nil, nil, err
 		}
 
@@ -241,7 +240,7 @@ func DescribeInstancesStatus(ctx context.Context, ec2InstanceIds []string, ec2Sv
 
 			if is.InstanceStatus.Status == ec2Types.SummaryStatusImpaired ||
 				is.SystemStatus.Status == ec2Types.SummaryStatusImpaired {
-				l.Error("Unhealthy instance")
+				l.Error("EC2 instance is unhealthy")
 				unhealthyInstanceIds = append(unhealthyInstanceIds, aws.ToString(is.InstanceId))
 			} else {
 				l.Trace("Healthy instance")
@@ -262,7 +261,7 @@ func TerminateInstancesInASG(ctx context.Context, ec2InstanceIds []string, decre
 
 		_, err := autoscalingSvc.TerminateInstanceInAutoScalingGroup(ctx, stopInstanceInput)
 		if err != nil {
-			log.WithError(err).Error("Failed to terminate instance")
+			log.WithError(err).WithField("_ec2Id", instanceId).Error("Failed to terminate the EC2 instance")
 			return err
 		}
 

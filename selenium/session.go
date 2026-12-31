@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/cachemaps/mapper"
@@ -29,7 +30,7 @@ type startSessRequest struct {
 	ResponseCh        chan map[string]interface{}
 }
 
-func startSession(ctx context.Context, net *network.NetworkConfiguration, driverCaps *capabilities.RequestCaps, sessReq startSessRequest) {
+func startSession(ctx context.Context, net *network.NetworkConfiguration, driverCaps *capabilities.RequestCaps, sessReq startSessRequest, l *log.Entry) {
 	reqUrl, ok := net.GetUrl("driver")
 	if !ok {
 		utils.SendToChanIfNotBlocked(sessReq.NonEssentialErrCh, fmt.Errorf("failed to get driver network"))
@@ -64,15 +65,20 @@ func startSession(ctx context.Context, net *network.NetworkConfiguration, driver
 	var reply map[string]interface{}
 	err = json.NewDecoder(resp.Body).Decode(&reply)
 	if err != nil {
-		utils.SendToChanIfNotBlocked(sessReq.EssentialErrCh, err)
+		utils.SendToChanIfNotBlocked(sessReq.EssentialErrCh, error(&utils.ClientError{
+			Message: "Browser returned an invalid response to the session request.",
+			Cause:   fmt.Errorf("invalid WebDriver response (HTTP %d): %w", resp.StatusCode, err),
+		}))
 		return
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		l.WithField("response", reply).Debug("WebDriver rejected the session request")
+		err := sessionRejectedErr(resp.StatusCode, reply)
 		if resp.StatusCode == http.StatusBadRequest {
-			utils.SendToChanIfNotBlocked(sessReq.EssentialErrCh, fmt.Errorf("%v", reply))
+			utils.SendToChanIfNotBlocked(sessReq.EssentialErrCh, err)
 		} else {
-			utils.SendToChanIfNotBlocked(sessReq.NonEssentialErrCh, fmt.Errorf("%v", reply))
+			utils.SendToChanIfNotBlocked(sessReq.NonEssentialErrCh, err)
 		}
 		return
 	}
@@ -80,27 +86,71 @@ func startSession(ctx context.Context, net *network.NetworkConfiguration, driver
 	go func() {
 		err := StartRecording(net)
 		if err != nil {
-			log.WithError(err).Error("Failed to start recording")
+			l.WithError(err).Error("Failed to start recording")
 		}
 	}()
 
 	utils.SendToChanIfNotBlocked(sessReq.ResponseCh, reply)
 }
 
-func WaitForSessionStart(ctx context.Context, net *network.NetworkConfiguration, driverCaps *capabilities.RequestCaps) *startSessRequest {
+func sessionRejectedErr(statusCode int, reply map[string]interface{}) error {
+	value, _ := reply["value"].(map[string]interface{})
+	code, _ := value["error"].(string)
+	message, _ := value["message"].(string)
+
+	lines := make([]string, 0)
+	for _, line := range strings.Split(message, "\n") {
+		line = strings.TrimSpace(line)
+		if isDriverMetadata(line) {
+			break
+		}
+		if line != "" {
+			lines = append(lines, strings.TrimSuffix(line, "."))
+		}
+	}
+	answer := strings.Join(lines, ". ")
+	if !strings.Contains(answer, code) {
+		answer = code + ": " + answer
+	}
+	answer = strings.TrimSuffix(utils.CleanDetails(answer), ":")
+
+	if answer == "" {
+		return &utils.ClientError{
+			Message:     "Browser rejected the session request without a reason.",
+			Details:     fmt.Sprintf("Browser rejected the session request without a reason (HTTP %d).", statusCode),
+			ClientCause: true,
+		}
+	}
+	return &utils.ClientError{
+		Message:     fmt.Sprintf("Browser rejected the session request: %s.", answer),
+		Details:     fmt.Sprintf("Browser rejected the session request (HTTP %d): %s.", statusCode, answer),
+		ClientCause: true,
+	}
+}
+
+func isDriverMetadata(line string) bool {
+	for _, prefix := range []string{"Stacktrace", "#", "Build info", "System info", "Driver info", "Host info", "Capabilities", "Command:"} {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func WaitForSessionStart(ctx context.Context, net *network.NetworkConfiguration, driverCaps *capabilities.RequestCaps, l *log.Entry) *startSessRequest {
 	sessReq := startSessRequest{
 		EssentialErrCh:    make(chan error),
 		NonEssentialErrCh: make(chan error),
 		ResponseCh:        make(chan map[string]interface{}),
 	}
 
-	go startSession(ctx, net, driverCaps, sessReq)
+	go startSession(ctx, net, driverCaps, sessReq, l)
 
 	return &sessReq
 }
 
 func CloseSession(mapperEntity *mapper.Mapper) {
-	l := log.WithFields(log.Fields{config.TaskIdKey: mapperEntity.TaskId, config.SessionIdKey: mapperEntity.SessionID, config.RouterUUID: mapperEntity.RouterUUID})
+	l := mapperEntity.LogEntry()
 	if !config.Conf.SingleTenant {
 		l = l.WithField("workspace", mapperEntity.Workspace)
 	}
@@ -110,12 +160,12 @@ func CloseSession(mapperEntity *mapper.Mapper) {
 	go func() {
 		err := finishRecording(&mapperEntity.Network)
 		if err != nil {
-			log.WithError(err).Error("Failed to finish recording")
+			l.WithError(err).Error("Failed to finish recording")
 			// Try to stop recording as fallback if the error is "failed to get url of recorder finish"
 			if err.Error() == "failed to get url of recorder finish" {
 				stopErr := stopRecording(&mapperEntity.Network)
 				if stopErr != nil {
-					log.WithError(stopErr).Error("Failed to stop recording as fallback")
+					l.WithError(stopErr).Error("Failed to stop recording as fallback")
 				}
 			}
 		}
@@ -128,27 +178,27 @@ func CloseSession(mapperEntity *mapper.Mapper) {
 		defer cancel()
 		req, err := http.NewRequestWithContext(timeoutCtx, http.MethodDelete, sessionUrl.String(), nil)
 		if err != nil {
-			l.WithError(err).Error("Failed to create request")
+			l.WithError(err).Error("Failed to create the browser close request")
 			return
 		}
 		req.Host = driverHost(&mapperEntity.Network)
 
-		l.WithFields(log.Fields{"method": req.Method, "url": req.URL}).Debug("closing driver")
+		l.Debug("Closing the browser session")
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			l.WithError(err).Error("Failed to close driver")
+			l.WithError(err).Error("Failed to close the browser session")
 			return
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			l.WithField("statusCode", resp.Status).Error("Cancel request returned not success status code")
+			l.WithField("status", resp.StatusCode).Error("Browser rejected the close request")
 			return
 		}
 	} else {
-		l.Error("failed to get driver url")
+		l.Error("Session has no browser endpoint")
 	}
 
-	l.Debug("driver closed")
+	l.Debug("Browser session closed")
 }
 
 // driverHost returns the Host header value for driver requests.

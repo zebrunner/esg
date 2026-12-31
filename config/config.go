@@ -3,6 +3,7 @@ package config
 import (
 	"flag"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -63,6 +64,8 @@ type Config struct {
 	UsePublicIp          bool
 	S3Bucket             string // For static artifacts
 	S3Region             string
+	S3ArtifactTags       utils.TagMap
+	S3ArtifactTagFiles   string
 	S3AwsAccessKeyID     string
 	S3AwsSecretAccessKey string
 
@@ -98,6 +101,8 @@ type Config struct {
 	EcsTaskDefinitionTags utils.TagMap
 
 	RootCACert string
+
+	LogUnknownRoutes bool
 }
 
 func init() {
@@ -136,10 +141,12 @@ func init() {
 	flag.BoolVar(&Conf.UsePublicIp, "use-public-ip", false, "Use or no public ip address for browser slave instances")
 	flag.StringVar(&Conf.S3Bucket, "s3-bucket", "", "S3 Bucket name for pushing artifacts")
 	flag.StringVar(&Conf.S3Region, "s3-region", "", "S3 Bucket region for pushing artifacts")
+	flag.Var(&Conf.S3ArtifactTags, "s3-artifact-tags", "Tags to apply to S3 artifacts in key=value,key=value format")
+	flag.StringVar(&Conf.S3ArtifactTagFiles, "s3-artifact-tag-files", "", "S3 artifacts to tag: all or comma-separated exact file names. If empty, no artifacts are tagged")
 	flag.StringVar(&Conf.S3AwsAccessKeyID, "s3-aws-access-key-id", "", "Access key for S3 bucket")
 	flag.StringVar(&Conf.S3AwsSecretAccessKey, "s3-aws-secret-access-key", "", "Secret key for S3 bucket")
 
-	flag.StringVar(&Conf.LogLevel, "log-level", "debug", "Desired log level. Valid levels: `panic`, `fatal`, `error`, `warning`, `info`, `debug`, `trace`")
+	flag.StringVar(&Conf.LogLevel, "log-level", "info", "Desired log level. Valid levels: `panic`, `fatal`, `error`, `warning`, `info`, `debug`, `trace`")
 	flag.StringVar(&Conf.AwsLogsGroup, "aws-logs-group", "", "Aws cloud watch logs group")
 
 	flag.Float64Var(&Conf.ReserveInstancesPercent, "reserve-instances-percent", 0.25, "Reserved cluster capacity quota during scale up and down operations")
@@ -168,7 +175,48 @@ func init() {
 	flag.Var(&Conf.EcsTaskTags, "ecs-task-tags", "Tags to apply to ECS tasks (RunTask) in key=value,key=value format")
 	flag.Var(&Conf.EcsTaskDefinitionTags, "ecs-task-definition-tags", "Tags to apply to ECS task definitions in key=value,key=value format. If 'Name' is not provided, defaults to family:revision")
 
+	flag.BoolVar(&Conf.LogUnknownRoutes, "log-unknown-routes", false, "Log requests to unknown routes as scanner_probe or unknown_route security events")
 	flag.StringVar(&Conf.RootCACert, "root-ca-cert", "", "Default base64-encoded PEM CA certificate injected into browser containers. Can be overridden per-session via zebrunner:options.rootCACert capability")
+}
+
+func LoadFromEnv() {
+	secrets := map[string]struct {
+		env    string
+		target *string
+	}{
+		"db-connection":                  {"DATABASE", &Conf.DbConnectionString},
+		"aws-secret-access-key":          {"AWS_SECRET_ACCESS_KEY", &Conf.AwsSecretAccessKey},
+		"s3-aws-secret-access-key":       {"S3_AWS_SECRET_ACCESS_KEY", &Conf.S3AwsSecretAccessKey},
+		"zebrunner-integration-password": {"ZEBRUNNER_INTEGRATION_PASSWORD", &Conf.ZebrunnerIntegrationPassword},
+	}
+	settings := map[string]string{
+		"s3-artifact-tags":      "S3_ARTIFACT_TAGS",
+		"s3-artifact-tag-files": "S3_ARTIFACT_TAG_FILES",
+	}
+
+	flag.Visit(func(f *flag.Flag) {
+		delete(secrets, f.Name)
+		delete(settings, f.Name)
+	})
+
+	for _, secret := range secrets {
+		if value := os.Getenv(secret.env); value != "" {
+			*secret.target = value
+		}
+	}
+	for name, env := range settings {
+		if value := strings.TrimSpace(os.Getenv(env)); value != "" {
+			if err := flag.Set(name, value); err != nil {
+				logrus.WithError(err).Fatalf("Invalid %s", env)
+			}
+		}
+	}
+
+	files := strings.Split(Conf.S3ArtifactTagFiles, ",")
+	for i := range files {
+		files[i] = strings.TrimSpace(files[i])
+	}
+	Conf.S3ArtifactTagFiles = strings.Join(files, ",")
 }
 
 // When static credentials are provided, IMDS calls should be skipped.
@@ -195,6 +243,10 @@ func (c *Config) ParseLogLevel() logrus.Level {
 	case "trace":
 		return logrus.TraceLevel
 	default:
-		return logrus.DebugLevel
+		if c.LogLevel != "" {
+			logrus.WithField("logLevel", c.LogLevel).Warn("Unknown LOG_LEVEL, using info")
+		}
+		c.RecorderLogLvl = "info"
+		return logrus.InfoLevel
 	}
 }

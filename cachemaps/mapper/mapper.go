@@ -5,13 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/redis/go-redis/v9"
+	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/cachemaps"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
+	envtype "github.com/zebrunner/esg/environment/envType"
 	"github.com/zebrunner/esg/environment/network"
+	"github.com/zebrunner/esg/utils"
 )
 
 type Status int
@@ -24,6 +29,12 @@ const (
 	Stopped
 )
 
+const (
+	startingTaskPrefix = "starting-task:"
+	startingTaskTTL    = time.Hour
+	launchOwnerPrefix  = "launch-owner:"
+)
+
 type StoppedReason string
 
 const (
@@ -33,6 +44,7 @@ const (
 	TaskLost           StoppedReason = "task aborted as it wasn't found in cache"
 	TaskAborted        StoppedReason = "task aborted"
 	TaskFinished       StoppedReason = "task finished"
+	TaskCrashed        StoppedReason = "task stopped unexpectedly"
 	SessionIdleTimeout StoppedReason = "session stopped due IDLE timeout"
 )
 
@@ -48,7 +60,14 @@ type Mapper struct {
 	TaskId       string        `json:",omitempty"`
 	SessionID    string        `json:",omitempty"`
 	StopReason   StoppedReason `json:",omitempty"`
+	StopDetails  string        `json:",omitempty"`
 	Workspace    string        `json:",omitempty"`
+
+	ReadyAt              *time.Time    `json:",omitempty"`
+	StartupDuration      time.Duration `json:",omitempty"`
+	StartupAttempts      int           `json:",omitempty"`
+	RegistrationAttempts int           `json:",omitempty"`
+
 	// Children lists the session ids issued by browser refreshes, in the order they were handed out.
 	Children []string `json:",omitempty"`
 	// RootUUID marks this record as a pointer to the session that owns the task, and is set on it alone.
@@ -64,6 +83,98 @@ func (m Mapper) CurrentUUID() string {
 	}
 
 	return m.RouterUUID
+}
+
+func (m *Mapper) LogEntry() *log.Entry {
+	fields := log.Fields{config.RouterUUID: m.RouterUUID}
+	if current := m.CurrentUUID(); current != m.RouterUUID {
+		fields[config.ChildUUIDKey] = current
+	}
+	if m.TaskId != "" {
+		fields[config.TaskIdKey] = m.TaskId
+	}
+	if m.SessionID != "" {
+		fields[config.SessionIdKey] = m.SessionID
+	}
+	l := log.WithFields(fields)
+	if m.Capabilities != nil {
+		l = utils.WithLaunchUUID(l, m.Capabilities.LaunchUUID.ToPrimitive())
+	}
+	return l
+}
+
+func (m *Mapper) LogExecutionSummary(task *ecsTypes.Task) {
+	fields := log.Fields{
+		"stopReason":           m.StopReason,
+		"startupDuration":      m.StartupDuration,
+		"startupAttempts":      m.StartupAttempts,
+		"registrationAttempts": m.RegistrationAttempts,
+	}
+	if m.Capabilities != nil {
+		if platform := m.Capabilities.PlatformName.ToPrimitive(); platform != "" {
+			fields["platform"] = platform
+		}
+		if browser := m.Capabilities.BrowserName.ToPrimitive(); browser != "" {
+			fields["browser"] = browser
+		}
+		if version := m.Capabilities.BrowserVersion.ToPrimitive(); version != "" {
+			fields["version"] = version
+		}
+		if version := m.Capabilities.PlaywrightVersion.ToPrimitive(); version != "" {
+			fields["playwrightVersion"] = version
+		}
+	}
+	if m.StopDetails != "" {
+		fields["stopDetails"] = m.StopDetails
+	}
+	l := m.LogEntry().WithFields(fields)
+	if task != nil {
+		l = l.WithFields(utils.TaskStopFields(task))
+		if m.ReadyAt != nil && task.StoppingAt != nil && !task.StoppingAt.Before(*m.ReadyAt) {
+			l = l.WithField("executionDuration", task.StoppingAt.Sub(*m.ReadyAt))
+		}
+	}
+	l.Info("Execution summary")
+}
+
+func ParseStopReason(reason string) (StoppedReason, bool) {
+	switch stopReason := StoppedReason(reason); stopReason {
+	case TaskStartupFailure, TaskUnhealthy, TaskMaxTimeout, TaskLost, TaskAborted, SessionIdleTimeout:
+		return stopReason, true
+	}
+	return "", false
+}
+
+func (m Mapper) StopMessage() string {
+	if m.StopDetails != "" {
+		return m.StopDetails
+	}
+	switch m.StopReason {
+	case SessionIdleTimeout:
+		return fmt.Sprintf("Session closed after %s without commands (idleTimeout).", utils.FormatDuration(time.Duration(m.IdleTimeout)*time.Second))
+	case TaskMaxTimeout:
+		if m.Capabilities != nil {
+			return fmt.Sprintf("Run stopped after reaching the %s time limit (maxTimeout).", utils.FormatDuration(time.Duration(m.Capabilities.MaxTimeout)*time.Second))
+		}
+		return "Run stopped after reaching the time limit (maxTimeout)."
+	case TaskUnhealthy:
+		if m.Capabilities == nil || !strings.EqualFold(m.Capabilities.PlatformName.ToPrimitive(), envtype.GENERIC.String()) {
+			return "Session stopped because the browser was not responding."
+		}
+		return "Run stopped because the test executor was not responding."
+	case TaskStartupFailure:
+		return "Session or test executor failed to start."
+	case TaskLost:
+		return "Run stopped because ESG lost its session data."
+	case TaskCrashed:
+		return "Run stopped unexpectedly."
+	case TaskAborted:
+		return "Run was canceled."
+	case TaskFinished:
+		return "Session has already finished."
+	default:
+		return "Session has already stopped."
+	}
 }
 
 func (m Mapper) IsIdle() bool {
@@ -172,6 +283,30 @@ func UpdateAccessedAt(routerUUID string, accessedAt time.Time) (bool, error) {
 	return err == nil, err
 }
 
+func WriteStartingTask(routerUUID, taskId string) error {
+	return config.RedisCluster.Set(context.Background(), startingTaskPrefix+routerUUID, taskId, startingTaskTTL).Err()
+}
+
+func FindStartingTask(routerUUID string) (string, error) {
+	taskId, err := config.RedisCluster.Get(context.Background(), startingTaskPrefix+routerUUID).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return taskId, err
+}
+
+func WriteLaunchOwner(workspace, launchUUID, routerUUID string) error {
+	return config.RedisCluster.Set(context.Background(), launchOwnerPrefix+workspace+":"+launchUUID, routerUUID, config.Conf.MaxTimeout+time.Hour).Err()
+}
+
+func FindLaunchOwner(workspace, launchUUID string) (string, error) {
+	routerUUID, err := config.RedisCluster.Get(context.Background(), launchOwnerPrefix+workspace+":"+launchUUID).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return routerUUID, err
+}
+
 // Find returns the session that owns uuid, following a child session id to the record holding the task.
 func Find(uuid string) (*Mapper, error) {
 	entity, err := findExact(uuid)
@@ -228,16 +363,24 @@ func ExpireChildren(children []string, expiration time.Duration) error {
 func findExact(uuid string) (*Mapper, error) {
 	data, err := config.RedisCluster.Get(context.Background(), uuid).Result()
 	if err != nil {
+		if !IsNotFound(err) {
+			log.WithField(config.RouterUUID, uuid).WithError(err).Error("Failed to read the session from Redis")
+		}
 		return nil, err
 	}
 
 	var entity Mapper
 	err = json.Unmarshal([]byte(data), &entity)
 	if err != nil {
+		log.WithField(config.RouterUUID, uuid).WithError(err).Error("Session record in Redis is invalid")
 		return nil, err
 	}
 
 	return &entity, nil
+}
+
+func IsNotFound(err error) bool {
+	return errors.Is(err, redis.Nil)
 }
 
 func WriteShapedEntities(mappers map[string]Mapper, expiration time.Duration) error {

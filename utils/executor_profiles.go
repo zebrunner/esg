@@ -121,7 +121,7 @@ func parseExecutorProfiles(profilesRaw string) (ExecutorProfiles, error) {
 	}
 
 	if len(profiles) == 0 {
-		return nil, fmt.Errorf("generic executor profiles are empty")
+		return nil, fmt.Errorf("At least one executor profile is required.")
 	}
 
 	return profiles, nil
@@ -132,6 +132,6 @@ func validateExecutorProfile(profile string) error {
 	case ExecutorProfileMaven, ExecutorProfilePython, ExecutorProfileGradle, ExecutorProfilePlaywright:
 		return nil
 	default:
-		return fmt.Errorf("unsupported generic executor profile: %s", profile)
+		return fmt.Errorf("Executor profile %q is not supported.", profile)
 	}
 }

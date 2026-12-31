@@ -35,7 +35,7 @@ func writeRecords(items map[string]ResourceItem) error {
 				log.WithError(err).WithField(config.RouterUUID, item.resourceToAdd.RouterUUID).Warn("Failed to marshal resource")
 				continue
 			}
-			rdbPipe.Set(context.Background(), key, data, -1)
+			rdbPipe.Set(context.Background(), key, data, config.Conf.ServiceStartupTimeout+time.Minute)
 			rdbPipe.SAdd(context.Background(), cachemaps.UNALLOCATED_RESOURCES.String(), key)
 		} else if item.resourceToDelete != nil {
 			rdbPipe.Del(context.Background(), key)

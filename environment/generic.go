@@ -80,15 +80,16 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 	}
 
 	if caps.RepositoryUrl == "" {
-		return nil, fmt.Errorf("executor repository is not specified! RepositoryUrl='%s'", caps.RepositoryUrl)
+		return nil, fmt.Errorf("repositoryUrl is required for the test executor.")
 	}
 
 	cloneCommand := fmt.Sprintf("git clone --progress --depth=1 --single-branch %s %s %s", branchArg, caps.RepositoryUrl, workDir)
 	//fmt.Printf("cloneCommand: %s\n", cloneCommand)
+	cloneCommand = fmt.Sprintf(`%[1]s || { echo "Clone failed, trying once more in 5 seconds"; sleep 5; %[1]s; }`, cloneCommand)
 
 	downloadUrls, extractErr := utils.ExtractCapabilityAsString(caps.EnvVariables.ToPrimitive(), "zebrunner:downloadUrls")
 	if extractErr != nil {
-		log.Debug(extractErr)
+		log.WithField(config.RouterUUID, routerUUID).Warnf("Options downloadUrls, executorProfiles, and executorVolumes are ignored: %v", extractErr)
 	}
 
 	cloneContainer := Container{
@@ -124,10 +125,7 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 
 	envVars := caps.EnvVariables.ToPrimitive()
 
-	executorProfiles, extractProfilesErr := utils.ExtractCapabilityAsString(envVars, "zebrunner:executorProfiles")
-	if extractProfilesErr != nil {
-		log.Debug(extractProfilesErr)
-	}
+	executorProfiles, _ := utils.ExtractCapabilityAsString(envVars, "zebrunner:executorProfiles")
 
 	profiles, err := utils.ResolveExecutorProfiles(executorProfiles, envVars["EXECUTOR_PROFILES"], caps.Image.ToPrimitive(), conf.GenericExecutorImageProfiles)
 	if err != nil {
@@ -156,7 +154,7 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 	}
 
 	if caps.LaunchCommand == "" {
-		return nil, fmt.Errorf("executor container launch command is not specified! LaunchCommand='%s'", caps.LaunchCommand)
+		return nil, fmt.Errorf("launchCommand is required for the test executor.")
 	}
 	launchCommand := caps.LaunchCommand
 
@@ -270,12 +268,7 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 		},
 		ReadOnlyRootFileSystem: true,
 	}
-	if caps.EnvVariables != nil {
-		for v, k := range caps.EnvVariables {
-			//fmt.Printf("var: %v; %v\n", v, k)
-			recorderContainer.Env[v] = k
-		}
-	}
+	addRecorderVariables(&recorderContainer, caps.EnvVariables, workspace, routerUUID)
 
 	uploaderContainer := Container{
 		Name:        "uploader",
@@ -289,6 +282,8 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 		Essential:  false,
 		Env: map[string]string{
 			"S3_KEY_PATTERN":        fmt.Sprintf("s3://%s/%s/artifacts/launches", conf.S3Bucket, workspace),
+			"S3_ARTIFACT_TAGS":      buildS3Tags(conf.S3ArtifactTags),
+			"S3_ARTIFACT_TAG_FILES": conf.S3ArtifactTagFiles,
 			"AWS_ACCESS_KEY_ID":     conf.S3AwsAccessKeyID,
 			"AWS_SECRET_ACCESS_KEY": conf.S3AwsSecretAccessKey,
 			"AWS_DEFAULT_REGION":    conf.S3Region,
@@ -332,10 +327,7 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 	// since "zebrunner:executorVolumes" is not part of the standard Capabilities struct
 	executorVolumes, extractErr := utils.ExtractCapabilityAsString(caps.EnvVariables.ToPrimitive(), "zebrunner:executorVolumes")
 
-	if extractErr != nil {
-		log.Trace(extractErr)
-	} else if executorVolumes != "" {
-		log.Debugf("executorVolumes capability set: %s", executorVolumes)
+	if extractErr == nil && executorVolumes != "" {
 		executorVolumesPaths := strings.Split(executorVolumes, ",")
 		addValidatedVolumes(executorVolumesPaths, "executor-volume", volumes, []*Container{&executorContainer})
 	}
@@ -419,7 +411,7 @@ func addValidatedVolumes(paths []string, volumePrefix string, volumes map[string
 		}
 
 		if seenPaths[path] {
-			log.Warnf("duplicate %s path skipped (already in request): %s", volumePrefix, path)
+			log.WithField("volumeType", volumePrefix).Warn("Skipping duplicate volume in request")
 			continue
 		}
 
@@ -431,7 +423,7 @@ func addValidatedVolumes(paths []string, volumePrefix string, volumes map[string
 			}
 		}
 		if alreadyExists {
-			log.Warnf("duplicate %s path skipped (already in volumes): %s", volumePrefix, path)
+			log.WithField("volumeType", volumePrefix).Warn("Skipping volume with an existing mount path")
 			continue
 		}
 

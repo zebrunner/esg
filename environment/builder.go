@@ -1,20 +1,22 @@
 package environment
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/zebrunner/esg/cachemaps/definitionmap"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
 	envtype "github.com/zebrunner/esg/environment/envType"
 	"github.com/zebrunner/esg/images"
+	"github.com/zebrunner/esg/utils"
 )
 
 var (
-	uploaderImage        = config.ZebrunnerEcrRegistryUri + "/" + "uploader:3.6.2"
+	uploaderImage        = config.ZebrunnerEcrRegistryUri + "/" + "uploader:3.6.3"
 	mitmImage            = config.ZebrunnerEcrRegistryUri + "/" + "mitmproxy:2.3"
 	recorderImage        = config.ZebrunnerEcrRegistryUri + "/" + "recorder:2.4"
 	cypressRecorderImage = config.ZebrunnerEcrRegistryUri + "/" + "cypress-recorder:1.3"
@@ -24,6 +26,25 @@ var (
 	winUploaderImage     = config.ZebrunnerEcrRegistryUri + "/" + "uploader:1.1-win"
 	winRecorderImage     = config.ZebrunnerEcrRegistryUri + "/" + "recorder:2.0-win"
 )
+
+func buildS3Tags(tagMap utils.TagMap) string {
+	if len(tagMap) == 0 {
+		return ""
+	}
+
+	keys := make([]string, 0, len(tagMap))
+	for key := range tagMap {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	tags := make([]map[string]string, 0, len(keys))
+	for _, key := range keys {
+		tags = append(tags, map[string]string{"Key": key, "Value": tagMap[key]})
+	}
+	encoded, _ := json.Marshal(map[string][]map[string]string{"TagSet": tags})
+	return string(encoded)
+}
 
 // Must run after flag.Parse so config-provided overrides replace the built-in defaults.
 func ResolveImageOverrides() {
@@ -90,39 +111,8 @@ func BuildEnvForTaskDefinitionOverride(workspace string, caps *capabilities.Capa
 	if err != nil {
 		return nil, "", err
 	}
-	env, err = selectAutoUpdateEnvironment(*image, env, func(fallbackImage images.Image) (*ExecutionEnvironment, error) {
-		return buildFn(workspace, routerUUID, fallbackImage, caps)
-	}, func(candidate *ExecutionEnvironment) bool {
-		_, found := definitionmap.FindRevision(candidate.HashOvverideDefinition())
-		return found
-	})
-	if err != nil {
-		return nil, "", err
-	}
 
 	return env, routerUUID, nil
-}
-
-func selectAutoUpdateEnvironment(image images.Image, preferred *ExecutionEnvironment, buildFallback func(images.Image) (*ExecutionEnvironment, error), hasDefinition func(*ExecutionEnvironment) bool) (*ExecutionEnvironment, error) {
-	if !strings.HasSuffix(image.Tag, capabilities.AutoUpdateVersionSuffix) || image.RepositoryName != image.BrowserName+capabilities.AutoUpdateVersionSuffix {
-		return preferred, nil
-	}
-	if hasDefinition(preferred) {
-		return preferred, nil
-	}
-
-	fallbackImage, err := images.ImageFromString(image.BrowserName, image.Tag)
-	if err != nil {
-		return nil, err
-	}
-	fallback, err := buildFallback(*fallbackImage)
-	if err != nil {
-		return nil, err
-	}
-	if hasDefinition(fallback) {
-		return fallback, nil
-	}
-	return preferred, nil
 }
 
 type envBuilder func(string, string, images.Image, *capabilities.Capabilities) (*ExecutionEnvironment, error)
@@ -146,7 +136,7 @@ func getEnvironmentBuilder(caps *capabilities.Capabilities) (envBuilder, error) 
 	case envtype.PLAYWRIGHT.String():
 		return buildPlaywright, nil
 	default:
-		return nil, fmt.Errorf("platform is not supported. platformName=%s", caps.PlatformName.ToPrimitive())
+		return nil, fmt.Errorf("Platform %q is not supported.", caps.PlatformName.ToPrimitive())
 	}
 }
 
@@ -159,13 +149,7 @@ func buildImageFromCaps(caps *capabilities.Capabilities) (*images.Image, error) 
 	case envtype.ANY.String():
 		fallthrough
 	case envtype.LINUX.String():
-		browser := remapName(caps.BrowserName.ToPrimitive())
-		version := remapVersion(caps.BrowserVersion.ToPrimitive())
-		// Auto-update tags carry the suffix, so the request must resolve the auto-update repository.
-		if strings.HasSuffix(version, capabilities.AutoUpdateVersionSuffix) {
-			browser += capabilities.AutoUpdateVersionSuffix
-		}
-		return images.ImageFromString(browser, version)
+		return images.ImageFromString(remapName(caps.BrowserName.ToPrimitive()), remapVersion(caps.BrowserVersion.ToPrimitive()))
 	case envtype.GENERIC.String():
 		return images.GetGenericImage(caps.Image.ToPrimitive())
 	case envtype.WINDOWS.String():
@@ -175,18 +159,18 @@ func buildImageFromCaps(caps *capabilities.Capabilities) (*images.Image, error) 
 		// delete caps.Image parsing
 		// and leave only // return images.ImageFromString(fmt.Sprintf("cypress-%s", caps.BrowserName.ToPrimitive()), caps.BrowserVersion.ToPrimitive())
 		if caps.Image.ToPrimitive() == "" {
-			return nil, fmt.Errorf("empty image for cypress platform")
+			return nil, fmt.Errorf("Cypress image must have a repository name and tag.")
 		}
 
 		imgArr := strings.Split(caps.Image.ToPrimitive(), "/")
 		if len(imgArr) == 0 {
-			return nil, fmt.Errorf("invalid image for cypress platform: '%s'", caps.Image.ToPrimitive())
+			return nil, fmt.Errorf("Cypress image must have a repository name and tag.")
 		}
 
 		repositoryTag := imgArr[len(imgArr)-1]
 		repositoryTagArr := strings.Split(repositoryTag, ":")
 		if len(repositoryTagArr) != 2 || repositoryTagArr[0] == "" || repositoryTagArr[1] == "" {
-			return nil, fmt.Errorf("invalid image for cypress platform: '%s'", caps.Image.ToPrimitive())
+			return nil, fmt.Errorf("Cypress image must have a repository name and tag.")
 		}
 
 		repository, tag := repositoryTagArr[0], repositoryTagArr[1]
@@ -196,17 +180,17 @@ func buildImageFromCaps(caps *capabilities.Capabilities) (*images.Image, error) 
 		return images.ImageFromString(repository, tag)
 	case envtype.PLAYWRIGHT.String():
 		if caps.BrowserName.ToPrimitive() == "" {
-			return nil, fmt.Errorf("browserName is required on playwright platform. supported: chromium, chrome, edge, firefox, webkit")
+			return nil, fmt.Errorf("browserName is required for Playwright: chromium, chrome, edge, firefox, or webkit.")
 		}
 
 		version := playwrightVersion(caps)
 		if version == "" {
-			return nil, fmt.Errorf("playwrightVersion is required on playwright platform. example: 1.58.2")
+			return nil, fmt.Errorf("playwrightVersion is required for Playwright, for example 1.58.2.")
 		}
 
 		return images.ImageFromString("playwright", version)
 	default:
-		return nil, fmt.Errorf("platform '%s' is not supported", caps.PlatformName.ToPrimitive())
+		return nil, fmt.Errorf("Platform %q is not supported.", caps.PlatformName.ToPrimitive())
 	}
 }
 

@@ -12,14 +12,10 @@ import (
 	envtype "github.com/zebrunner/esg/environment/envType"
 	"github.com/zebrunner/esg/environment/network"
 	"github.com/zebrunner/esg/images"
-
-	log "github.com/sirupsen/logrus"
 )
 
 func buildBrowser(workspace string, routerUUID string, image images.Image, caps *capabilities.Capabilities) (*ExecutionEnvironment, error) {
 	conf := &config.Conf
-
-	log.Trace("caps: ", caps)
 
 	var (
 		// Use the Downloads directory as the log directory for browser images.
@@ -52,13 +48,11 @@ func buildBrowser(workspace string, routerUUID string, image images.Image, caps 
 	tz, err := caps.GetTimeZone()
 	// Video recorder & artifacts uploader logic
 	if err != nil {
-		log.WithError(err).Error("failed to parse timezone")
 		return nil, err
 	}
 
 	resolution, err := caps.GetScreenResolution()
 	if err != nil {
-		log.WithError(err).Error("failed to parse screenResolution")
 		return nil, err
 	}
 
@@ -158,14 +152,12 @@ func buildBrowser(workspace string, routerUUID string, image images.Image, caps 
 	if caps.EnableVideo.ToPrimitive() {
 		videoSize, err := caps.GetVideoScreenSize(resolution)
 		if err != nil {
-			log.WithError(err).Error("failed to parse videoScreenSize")
 			return nil, err
 		}
 		recorderContainer.Env["VIDEO_SIZE"] = videoSize
 
 		frameRate, err := caps.GetFrameRate()
 		if err != nil {
-			log.WithError(err).Error("failed to parse frameRate")
 			return nil, err
 		}
 		recorderContainer.Env["FRAME_RATE"] = frameRate
@@ -191,6 +183,8 @@ func buildBrowser(workspace string, routerUUID string, image images.Image, caps 
 		Env: map[string]string{
 			"LOG_DIR":               logDir,
 			"S3_KEY_PATTERN":        fmt.Sprintf("s3://%s/%s/artifacts/test-sessions", conf.S3Bucket, workspace),
+			"S3_ARTIFACT_TAGS":      buildS3Tags(conf.S3ArtifactTags),
+			"S3_ARTIFACT_TAG_FILES": conf.S3ArtifactTagFiles,
 			"AWS_ACCESS_KEY_ID":     conf.S3AwsAccessKeyID,
 			"AWS_SECRET_ACCESS_KEY": conf.S3AwsSecretAccessKey,
 			"AWS_DEFAULT_REGION":    conf.S3Region,

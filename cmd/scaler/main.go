@@ -16,6 +16,7 @@ import (
 	"github.com/zebrunner/esg/cachemaps"
 	"github.com/zebrunner/esg/cachemaps/mapper"
 	"github.com/zebrunner/esg/cachemaps/utilsmap"
+	envtype "github.com/zebrunner/esg/environment/envType"
 	"github.com/zebrunner/esg/selenium"
 	"github.com/zebrunner/esg/service"
 	"github.com/zebrunner/esg/utils"
@@ -39,13 +40,13 @@ func stopLostTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup) {
 		case <-timer():
 			routerUuids, err := cachemaps.GetKeys(cachemaps.TASK)
 			if err != nil {
-				log.WithError(err).Warn("Failed to get list of taskmap keys!")
+				log.WithError(err).Warn("Failed to list tracked tasks in Redis")
 				continue
 			}
 
 			mapperEntities, err := mapper.FindAll(routerUuids)
 			if err != nil {
-				log.WithError(err).Warn("Failed to get cached mapper enties")
+				log.WithError(err).Warn("Failed to read sessions from Redis")
 				continue
 			}
 
@@ -58,7 +59,7 @@ func stopLostTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup) {
 
 			taskArns, err := service.GetClusterTasksArn(ctx, svc)
 			if err != nil {
-				log.WithError(err).Error("Error on ecs list-tasks operation")
+				log.WithError(err).Error("Failed to list tasks in the ECS cluster")
 				continue
 			}
 
@@ -86,7 +87,7 @@ func stopLostTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup) {
 
 			tasks, err := service.DescribeTasks(ctx, tasksToDescribe)
 			if err != nil {
-				log.WithError(err).Warn("StopLostTasks(): failed to describe lost tasks")
+				log.WithError(err).Warn("Failed to get ECS details for tasks without a session")
 				continue
 			}
 
@@ -102,7 +103,7 @@ func stopLostTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup) {
 
 					taskId := strings.Split(aws.ToString(task.TaskArn), "/")[2]
 					l := log.WithField(config.TaskIdKey, taskId)
-					l.Warn("Unrecognized task detected! Aborting")
+					l.Warn("Stopping a running task that has no session in Redis")
 
 					err := service.StopTaskForcibly(ctx, taskId, mapper.TaskLost)
 					if err != nil {
@@ -114,10 +115,64 @@ func stopLostTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup) {
 	}
 }
 
+func isTestExecutor(m mapper.Mapper) bool {
+	return m.Capabilities != nil && strings.EqualFold(m.Capabilities.PlatformName.ToPrimitive(), envtype.GENERIC.String())
+}
+
+func crashMessage(task *ecsTypes.Task) string {
+	for _, container := range task.Containers {
+		if aws.ToString(container.Name) == "executor" && container.ExitCode != nil && *container.ExitCode == 0 {
+			return zebrunner.ExecutorFinishedMessage
+		}
+	}
+	return utils.DescribeTaskFailure(task).Message
+}
+
+func logExecutorResult(m *mapper.Mapper, task *ecsTypes.Task) {
+	for _, container := range task.Containers {
+		if aws.ToString(container.Name) != "executor" || container.ExitCode == nil {
+			continue
+		}
+		l := m.LogEntry().WithField("exitCode", *container.ExitCode)
+		if *container.ExitCode == 0 {
+			l.Info("Test executor finished successfully")
+		} else {
+			l.WithFields(utils.TaskStopFields(task)).Warn("Test executor finished with an error")
+		}
+		return
+	}
+	m.LogEntry().WithFields(utils.TaskStopFields(task)).Warn("Test executor finished, but AWS did not report its exit code")
+}
+
+func abortExecutorLaunch(m mapper.Mapper, message string) {
+	if !isTestExecutor(m) {
+		return
+	}
+	launchUUID := m.Capabilities.LaunchUUID.ToPrimitive()
+	if launchUUID == "" {
+		return
+	}
+
+	zebrunner.QueueAbortLaunch(m.RouterUUID, m.Workspace, launchUUID, utils.WithReference(message, m.RouterUUID))
+}
+
+func closeCrashedSession(m mapper.Mapper) {
+	if m.SessionID == "" {
+		return
+	}
+	if err := cachemaps.RemoveFromSet(cachemaps.SESSION, m.RouterUUID); err != nil {
+		m.LogEntry().WithError(err).Warn("Failed to remove the crashed session from the active sessions")
+	}
+	if err := mapper.ExpireChildren(m.Children, 5*time.Minute); err != nil {
+		m.LogEntry().WithError(err).Warn("Failed to expire child session ids")
+	}
+}
+
 func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	timer := utils.CreateTimer(10 * time.Minute)
+	unhealthyTasks := make(map[string]bool)
 
 	for {
 		select {
@@ -126,13 +181,13 @@ func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 		case <-timer():
 			routerUuids, err := cachemaps.GetKeys(cachemaps.TASK)
 			if err != nil {
-				log.WithError(err).Warn("Failed to get list of taskmap keys!")
+				log.WithError(err).Warn("Failed to list tracked tasks in Redis")
 				continue
 			}
 
 			mapperEntities, err := mapper.FindAll(routerUuids)
 			if err != nil {
-				log.WithError(err).Warn("Failed to get cached mapper enties")
+				log.WithError(err).Warn("Failed to read sessions from Redis")
 				continue
 			}
 
@@ -160,6 +215,8 @@ func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 				}
 			}
 
+			previousUnhealthy := unhealthyTasks
+			unhealthyTasks = make(map[string]bool)
 			for _, task := range tasks {
 				taskId := strings.Split(aws.ToString(task.TaskArn), "/")[2]
 				l := log.WithField(config.TaskIdKey, taskId)
@@ -168,7 +225,7 @@ func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 				if aws.ToString(task.LastStatus) == "RUNNING" && aws.ToString(task.DesiredStatus) != "STOPPED" {
 					mapperEntity, ok := taskIdMapperMap[taskId]
 					if !ok {
-						l.Warn("Failed to find task in cache")
+						l.Warn("Running task has no session in Redis")
 						continue
 					}
 
@@ -176,24 +233,34 @@ func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 						continue
 					}
 
+					l = mapperEntity.LogEntry()
 					if task.HealthStatus == ecsTypes.HealthStatusUnhealthy {
-						l.Warn("Aborting task due to UNHEALTHY HealthStatus")
+						unhealthyTasks[taskId] = true
+					}
+					if unhealthyTasks[taskId] && previousUnhealthy[taskId] {
+						l.Warn("Stopping task after a failed health check")
 						err := service.StopTask(ctx, mapperEntity, mapper.TaskUnhealthy)
 						if err != nil {
 							l.WithError(err).Error("Failed to stop the task")
+						} else {
+							mapperEntity.StopReason = mapper.TaskUnhealthy
+							abortExecutorLaunch(mapperEntity, mapperEntity.StopMessage())
 						}
 					} else {
 						maxTimeout := time.Duration(mapperEntity.Capabilities.MaxTimeout) * time.Second
 						if task.CreatedAt != nil && time.Since(*task.CreatedAt) > maxTimeout {
-							l.WithField("maxTimeout", maxTimeout).Warn("Aborting task due to the max timeout")
+							l.WithFields(log.Fields{"maxTimeout": maxTimeout, "duration": time.Since(*task.CreatedAt)}).Warn("Stopping task at its execution time limit")
 							err := service.StopTask(ctx, mapperEntity, mapper.TaskMaxTimeout)
 							if err != nil {
-								l.WithError(err).Error("Failed to stop task. Trying to stop forcibly")
+								l.WithError(err).Error("Failed to stop the task at its time limit, retrying")
 								err := service.StopTaskForcibly(ctx, mapperEntity.TaskId, mapper.TaskMaxTimeout)
 								if err != nil {
-									l.WithError(err).Error("Failed to stop task forcibly")
+									l.WithError(err).Error("Failed to stop the task at its time limit")
+									continue
 								}
 							}
+							mapperEntity.StopReason = mapper.TaskMaxTimeout
+							abortExecutorLaunch(mapperEntity, mapperEntity.StopMessage())
 						}
 					}
 				}
@@ -216,13 +283,13 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 
 			routerUuids, err := cachemaps.GetKeys(cachemaps.TASK)
 			if err != nil {
-				log.WithError(err).Warn("Failed to get list of taskmap keys!")
+				log.WithError(err).Warn("Failed to list tracked tasks in Redis")
 				continue
 			}
 
 			mapperEntities, err := mapper.FindAll(routerUuids)
 			if err != nil {
-				log.WithError(err).Warn("Failed to get cached mapper enties")
+				log.WithError(err).Warn("Failed to read sessions from Redis")
 				continue
 			}
 
@@ -266,7 +333,7 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 				// for tracking task should be cached
 				cachedTask, ok := taskIdMapperMap[taskId]
 				if !ok {
-					l.Debug("Can't find non tracked stopped task in cache")
+					l.Debug("Stopped task has no session in Redis")
 					continue
 				}
 
@@ -280,8 +347,22 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 					if cachedTask.Status == mapper.Cypress {
 						cachedTask.Status = mapper.Stopped
 						cachedTask.StopReason = mapper.TaskFinished
-					} else {
+					} else if cachedTask.Status != mapper.Active || task.StoppedAt == nil || time.Since(*task.StoppedAt) <= 2*time.Minute {
 						continue
+					} else {
+						current, err := mapper.Find(cachedTask.RouterUUID)
+						if err != nil || current.Status != mapper.Active {
+							continue
+						}
+						cachedTask = *current
+						cachedTask.Status = mapper.Stopped
+						cachedTask.StopReason = mapper.TaskCrashed
+						cachedTask.StopDetails = crashMessage(task)
+						message := "Task stopped unexpectedly while its session was active"
+						if isTestExecutor(cachedTask) {
+							message = "Test executor stopped unexpectedly"
+						}
+						cachedTask.LogEntry().WithFields(utils.TaskStopFields(task)).Error(message)
 					}
 				}
 
@@ -289,28 +370,39 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 				cachedTask.UsageTracked = true
 				tasksCacheToUpdate[cachedTask.RouterUUID] = cachedTask
 
-				l = l.WithField(config.RouterUUID, cachedTask.RouterUUID)
-				if !config.Conf.SingleTenant {
-					l = l.WithField("workspace", cachedTask.Workspace)
-				}
-
-				// Don't track Unhealthy/StartupFailure/Lost tasks
-				if cachedTask.StopReason == mapper.TaskStartupFailure ||
-					cachedTask.StopReason == mapper.TaskUnhealthy ||
-					cachedTask.StopReason == mapper.TaskLost {
-					l.Info("Not tracking task with stop reason:", cachedTask.StopReason)
-					continue
-				}
-
 				tasksToTrack[&cachedTask] = task
 			}
 
 			// Set tracked status and expiration time 5 minutes to be able to return taskId and stop reason for task
 			err = mapper.WriteShapedEntities(tasksCacheToUpdate, 5*time.Minute)
 			if err != nil {
-				log.WithError(err).Error("Failed to update tracked tasks!")
+				log.WithError(err).Error("Failed to mark finished tasks as reported in Redis")
 			} else {
 				for cachedTask, task := range tasksToTrack {
+					if cachedTask.ReadyAt != nil {
+						cachedTask.LogExecutionSummary(task)
+					}
+					if isTestExecutor(*cachedTask) && cachedTask.StopReason == mapper.TaskFinished && cachedTask.StopDetails == "" {
+						logExecutorResult(cachedTask, task)
+					}
+					if cachedTask.StopReason == mapper.TaskCrashed {
+						abortExecutorLaunch(*cachedTask, cachedTask.StopMessage())
+						closeCrashedSession(*cachedTask)
+					}
+				}
+				for cachedTask, task := range tasksToTrack {
+					// Don't track Unhealthy/StartupFailure/Lost tasks and crashed test executors
+					if cachedTask.StopReason == mapper.TaskStartupFailure ||
+						cachedTask.StopReason == mapper.TaskUnhealthy ||
+						cachedTask.StopReason == mapper.TaskLost ||
+						(cachedTask.StopReason == mapper.TaskCrashed && isTestExecutor(*cachedTask)) {
+						l := cachedTask.LogEntry()
+						if !config.Conf.SingleTenant {
+							l = l.WithField("workspace", cachedTask.Workspace)
+						}
+						l.WithField("stopReason", cachedTask.StopReason).Debug("Skipping resource usage reporting")
+						continue
+					}
 					zebrunner.TrackResourcesUsage(cachedTask, task)
 				}
 			}
@@ -330,13 +422,13 @@ func stopIdleSessions(ctx context.Context, wg *sync.WaitGroup) {
 		case <-timer():
 			routerUuids, err := cachemaps.GetKeys(cachemaps.SESSION)
 			if err != nil {
-				log.WithError(err).Error("Failed to list uuid keys from sessions set!")
+				log.WithError(err).Error("Failed to list active sessions in Redis")
 				continue
 			}
 
 			mapperEntities, err := mapper.FindAll(routerUuids)
 			if err != nil {
-				log.WithError(err).Error("Failed to get mapper entities!")
+				log.WithError(err).Error("Failed to read active sessions from Redis")
 				continue
 			}
 
@@ -348,7 +440,7 @@ func stopIdleSessions(ctx context.Context, wg *sync.WaitGroup) {
 					continue
 				}
 
-				l := log.WithFields(log.Fields{config.TaskIdKey: mapperEntity.TaskId, config.SessionIdKey: mapperEntity.SessionID, config.RouterUUID: mapperEntity.RouterUUID})
+				l := mapperEntity.LogEntry()
 				if !config.Conf.SingleTenant {
 					l = l.WithField("workspace", mapperEntity.Workspace)
 				}
@@ -356,7 +448,7 @@ func stopIdleSessions(ctx context.Context, wg *sync.WaitGroup) {
 				// get actual record of the session and validate idle timeout one more time
 				mapperEntity, err := mapper.Find(mapperEntity.RouterUUID)
 				if err != nil {
-					l.WithError(err).Error("Failed to get mapperEntity!")
+					l.WithError(err).Error("Failed to read the session from Redis")
 					continue
 				}
 
@@ -373,9 +465,9 @@ func stopIdleSessions(ctx context.Context, wg *sync.WaitGroup) {
 
 					err = service.StopTask(ctx, *m, mapper.SessionIdleTimeout)
 					if err != nil {
-						l.WithError(err).Error("Failed to stop idle driver task!")
+						l.WithError(err).Error("Failed to stop the idle session")
 					} else {
-						l.Warn("task aborted due to the session idle timeout")
+						l.WithFields(log.Fields{"idleTimeoutSeconds": m.IdleTimeout, "idleDuration": time.Since(*m.AccessedAt)}).Info("Session closed after inactivity")
 					}
 				}(mapperEntity, l, &sessionsWg)
 			}
@@ -391,8 +483,11 @@ func main() {
 	}()
 
 	flag.Parse()
+	config.LoadFromEnv()
 
 	log.SetLevel(config.Conf.ParseLogLevel())
+	config.Conf.LogStartup("scaler")
+	config.Conf.CheckZebrunnerSettings()
 
 	initCtx, initCancel := context.WithTimeout(context.Background(), service.AwsCallTimeout)
 	defer initCancel()
@@ -410,7 +505,7 @@ func main() {
 	mapper.InitMapperWorkers()
 	err = utilsmap.ScalerVersion.Set(config.Version)
 	if err != nil {
-		log.WithError(err).Error("Failed to set scaler version in cache")
+		log.WithError(err).Error("Failed to save the scaler version in Redis")
 	}
 
 	scalersMap, err := service.InitScalingData(initCtx)
@@ -445,6 +540,9 @@ func main() {
 
 	wg.Add(1)
 	go trackResourceUsage(workerCtx, svc, &wg)
+
+	wg.Add(1)
+	go zebrunner.SendDeliveries(workerCtx, &wg)
 
 	log.Info("Service started")
 

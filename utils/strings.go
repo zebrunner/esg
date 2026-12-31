@@ -35,3 +35,11 @@ func (t *TagMap) Set(value string) error {
 	}
 	return nil
 }
+
+func Truncate(text string, maxLength int) string {
+	runes := []rune(text)
+	if len(runes) <= maxLength {
+		return text
+	}
+	return string(runes[:maxLength]) + "..."
+}

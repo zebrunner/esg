@@ -40,6 +40,28 @@ type instanceWatchWorker struct {
 	requests map[string]*instanceWaitRequest
 }
 
+func (w *instanceWatchWorker) activeRequests() map[string]*instanceWaitRequest {
+	instMutex.Lock()
+	defer instMutex.Unlock()
+
+	active := make(map[string]*instanceWaitRequest, len(w.requests))
+	for taskArn, request := range w.requests {
+		if request.ctx.Err() != nil {
+			log.WithField("taskArn", taskArn).Debug("Stopped waiting for a server because startup ended")
+			delete(w.requests, taskArn)
+			continue
+		}
+		active[taskArn] = request
+	}
+	return active
+}
+
+func (w *instanceWatchWorker) remove(taskArn string) {
+	instMutex.Lock()
+	defer instMutex.Unlock()
+	delete(w.requests, taskArn)
+}
+
 func (w *instanceWatchWorker) start() {
 	svc := ecs.NewFromConfig(service.AwsCfg)
 	ec2Svc := ec2.NewFromConfig(service.AwsCfg)
@@ -58,18 +80,9 @@ func (w *instanceWatchWorker) start() {
 		}
 		ctx, cancel = context.WithTimeout(context.Background(), service.AwsCallTimeout)
 
-		for k, v := range w.requests {
-			select {
-			case <-v.ctx.Done():
-				log.WithField("taskArn", k).Trace("instanceWatchWorker: deleting request from map due to the conext deadline")
-				delete(w.requests, k)
-			default:
-				continue
-			}
-		}
-
-		if len(w.requests) == 0 {
-			log.Trace("instanceWatchWorker: no requests found")
+		requests := w.activeRequests()
+		if len(requests) == 0 {
+			log.Trace("No tasks are waiting for a server")
 			continue
 		}
 
@@ -77,7 +90,7 @@ func (w *instanceWatchWorker) start() {
 		ciArns := make([]string, 0)
 		// ciArnTaskArnsMap - map for organazing response send from instanceWatchWorker
 		ciArnTaskArnsMap := make(map[string][]string, 0)
-		for taskArn, req := range w.requests {
+		for taskArn, req := range requests {
 			ciArn := aws.ToString(req.containerInstanceArn)
 			if ciArnTaskArnsMap[ciArn] == nil {
 				ciArnTaskArnsMap[ciArn] = make([]string, 0)
@@ -88,7 +101,7 @@ func (w *instanceWatchWorker) start() {
 
 		containerInstances, err := service.DescribeContainerInstances(ctx, ciArns, svc)
 		if err != nil {
-			log.WithError(err).Error("instanceWatchWorker: failed to describe container instances.")
+			log.WithError(err).Error("Failed to get container instances for starting tasks")
 			continue
 		}
 
@@ -99,7 +112,7 @@ func (w *instanceWatchWorker) start() {
 		for _, ci := range containerInstances {
 			ec2Id := aws.ToString(ci.Ec2InstanceId)
 			if ec2Id == "" {
-				log.WithField("ciArn", aws.ToString(ci.ContainerInstanceArn)).Warn("instanceWatchWorker: container instance doesn't contain ec2 instance id")
+				log.WithField("ciArn", aws.ToString(ci.ContainerInstanceArn)).Warn("Container instance has no EC2 instance ID")
 				continue
 			}
 
@@ -111,15 +124,15 @@ func (w *instanceWatchWorker) start() {
 		}
 
 		if len(ec2Ids) == 0 {
-			log.Trace("instanceWatchWorker: ec2 instance ids list is empty")
+			log.Trace("ECS returned no servers for waiting tasks")
 			continue
 		}
 
 		healthyInstanceIds, unhealthyInstanceIds, err := service.DescribeInstancesStatus(ctx, ec2Ids, ec2Svc)
 		if err != nil {
-			log.WithError(err).Error("instanceWatchWorker: failed to describe instances status.")
+			log.WithError(err).Error("Failed to get the health of EC2 instances")
 			if len(healthyInstanceIds) == 0 && len(unhealthyInstanceIds) == 0 {
-				log.Trace("instanceWatchWorker: healthy and unhealthy instances lists are empty")
+				log.Trace("AWS returned no server health data")
 				continue
 			}
 		}
@@ -128,7 +141,7 @@ func (w *instanceWatchWorker) start() {
 			// stop unhealthy instances
 			err := service.TerminateInstancesInASG(ctx, unhealthyInstanceIds, false, autoScalingSvc)
 			if err != nil {
-				log.WithError(err).Error("instanceWatchWorker: failed to terminate unhealthy instances.")
+				log.WithError(err).Error("Failed to terminate unhealthy EC2 instances")
 				continue
 			}
 
@@ -138,26 +151,26 @@ func (w *instanceWatchWorker) start() {
 				for _, containerInstanceArn := range containerInstanceArns {
 					taskArns := ciArnTaskArnsMap[containerInstanceArn]
 					for _, taskArn := range taskArns {
-						err := fmt.Errorf("instance unhealty, status: impaired")
-						log.WithField("taskArn", taskArn).WithError(err).Trace("instanceWatchWorker: error sent back to request")
+						err := fmt.Errorf("EC2 instance is unhealthy (status impaired)")
+						log.WithField("taskArn", taskArn).WithError(err).Debug("Server is unhealthy, restarting the task")
 
-						req := w.requests[taskArn]
+						req := requests[taskArn]
 						utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, err)
-						delete(w.requests, taskArn)
+						w.remove(taskArn)
 					}
 				}
 			}
 		}
 
 		if len(healthyInstanceIds) == 0 {
-			log.Warn("instanceWatchWorker: healthy instances are not found")
+			log.Warn("No healthy EC2 instances found for starting tasks")
 			continue
 		}
 
 		// describing only healthy instances...
 		ec2Instances, err := service.DescribeInstances(ctx, healthyInstanceIds, ec2Svc)
 		if err != nil {
-			log.Error("instanceWatchWorker: failed to describe ec2 instances")
+			log.WithError(err).Error("Failed to get EC2 instance details")
 			continue
 		}
 
@@ -167,10 +180,10 @@ func (w *instanceWatchWorker) start() {
 			for _, ciArn := range ciArns {
 				taskArns := ciArnTaskArnsMap[ciArn]
 				for _, taskArn := range taskArns {
-					log.WithField("taskArn", taskArn).WithError(err).Trace("instanceWatchWorker: described instance is sent back to request")
-					req := w.requests[taskArn]
+					log.WithField("taskArn", taskArn).Trace("Server found for the task")
+					req := requests[taskArn]
 					utils.SendToChanIfNotBlocked(req.ResponseCh, ec2Instance)
-					delete(w.requests, taskArn)
+					w.remove(taskArn)
 				}
 			}
 		}

@@ -1,9 +1,9 @@
 package zebrunner
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -25,8 +25,17 @@ const (
 	ABORT_API_PATH = "/api/reporting/v1/launches/uuid"
 	// TODO: delete as only all on-prem tenants will be upgraded
 	OLD_ABORT_API_PATH = "/api/reporting/api/project-test-runs/abort"
-	RETRY_COUNT        = 3
+
+	ExecutorFinishedMessage = "Test executor finished without closing the launch. Check the executor log."
 )
+
+func responseText(resp *http.Response) string {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2000))
+	if err != nil {
+		return ""
+	}
+	return utils.Truncate(strings.TrimSpace(string(body)), 500)
+}
 
 func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 	//log.Info("Task:", task)
@@ -36,16 +45,7 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 		return
 	}
 
-	l := log.WithField(config.RouterUUID, cachedTask.RouterUUID).WithField(config.TaskIdKey, cachedTask.TaskId)
-	if cachedTask.SessionID != "" {
-		l = l.WithField(config.SessionIdKey, cachedTask.SessionID)
-	}
-
-	requestUrl, err := url.ParseRequestURI(conf.ZebrunnerHost)
-	if err != nil {
-		log.WithError(err).Error("Failed to parse zebrunner base url")
-		return
-	}
+	l := cachedTask.LogEntry()
 
 	if task.StartedAt == nil || task.StoppingAt == nil || cachedTask.HealthAt == nil {
 		// don't calculate timing for terminated tasks by AWS due to the missted StartedAt!
@@ -69,14 +69,10 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 			l = l.WithField("HealthAt", *cachedTask.HealthAt) //time
 		}
 
-		l.Warn("Unable to track resourse usage!")
+		l.Warn("Cannot report resource usage without session timing data")
 		return
 	}
 
-	l.Trace("StartedAt: ", *task.StartedAt)
-	l.Trace("StoppingAt: ", *task.StoppingAt)
-
-	l.Trace("HealthAt: ", *cachedTask.HealthAt)
 	startedAt := *task.StartedAt //local var needed to calculate difference via Sub(..)
 	stoppingAt := *task.StoppingAt
 
@@ -88,16 +84,20 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 		provisioningTime = 0 // case when generic task executed faster, than task's healthcheck and entity cache rewrite
 	}
 
-	l.Trace("provisioningSeconds: ", provisioningTime.Seconds())
 	l = l.WithField("provisioningSeconds", provisioningTime.Seconds())
 	netTime := int64(math.Ceil(duration.Seconds() - provisioningTime.Seconds()))
 	// if task completed before it was marked as healthy (case for generic tasks)
 	if netTime <= 0 {
 		// generic healthcheck Timeout: 10 second
 		// means that task could be executed in (0,10] interval (seconds)
-		l.WithField("netTime", netTime).Debug("Net time is smaller than 0")
 		netTime = 10
 	}
+	l.WithFields(log.Fields{
+		"startedAt":  startedAt,
+		"stoppingAt": stoppingAt,
+		"healthAt":   healthAt,
+		"netSeconds": netTime,
+	}).Debug("Calculated resource usage")
 	platformName := strings.ToLower(cachedTask.Capabilities.PlatformName.ToPrimitive())
 	if platformName == "" || platformName == "generic" || platformName == "any" {
 		platformName = "linux"
@@ -112,11 +112,8 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 	}
 
 	if !conf.SingleTenant {
-		// add workspace/tenant to the url
-		requestUrl.Host = cachedTask.Workspace + "." + requestUrl.Host
 		l = l.WithField("workspace", cachedTask.Workspace)
 	}
-	requestUrl.Path = USAGE_API_PATH
 	requestBody := map[string]interface{}{
 		"cpu":       strconv.FormatInt(cpuUsage, 10) + " millicores",
 		"memory":    strconv.FormatInt(memUsage, 10) + " MiB",
@@ -126,70 +123,63 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 		"taskId":    cachedTask.RouterUUID,
 		"sessionId": cachedTask.SessionID,
 	}
-	l.Trace("request body to track resources: ", requestBody)
 
 	body, err := json.Marshal(requestBody)
 	if err != nil {
 		l.WithError(err).Error("Failed to marshal request data")
 		return
 	}
-	req, err := http.NewRequest(http.MethodPost, requestUrl.String(), bytes.NewBuffer(body))
-	if err != nil {
-		l.WithError(err).Error("Failed to create request")
-	}
-	req.SetBasicAuth(conf.ZebrunnerIntegrationUser, conf.ZebrunnerIntegrationPassword)
-	req.Header.Add("Content-Type", "application/json")
-	l.Trace("req: ", req)
-
-	resp, err := utils.RetryOnSendFailure(http.DefaultClient, RETRY_COUNT, time.Millisecond*250)(req)
-	if err != nil {
-		l.WithError(err).Error("Failed to send request")
-		return
-	}
-
-	if resp.StatusCode != http.StatusNoContent {
-		data := map[string]interface{}{}
-		err = json.NewDecoder(resp.Body).Decode(&data)
-
-		if err != nil {
-			l.WithError(err).Error("Failed to track task resource usage")
-		}
-		l.WithFields(log.Fields{
-			"status":   resp.Status,
-			"response": data,
-		}).Error("Failed to track task resource usage!")
-		return
-	} else {
-		l.WithField("request body", requestBody).Info("shape recorded")
-	}
+	(&delivery{
+		Kind:       resourceUsage,
+		RouterUUID: cachedTask.RouterUUID,
+		Workspace:  cachedTask.Workspace,
+		LaunchUUID: cachedTask.Capabilities.LaunchUUID.ToPrimitive(),
+		Body:       body,
+		CreatedAt:  time.Now(),
+	}).queue()
 }
 
 func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
+	if d := newLaunchClose(routerUUID, workspace, launchUUID, reason); d != nil {
+		d.sendNow()
+	}
+}
+
+func QueueAbortLaunch(routerUUID, workspace, launchUUID, reason string) {
+	if d := newLaunchClose(routerUUID, workspace, launchUUID, reason); d != nil {
+		d.queue()
+	}
+}
+
+func requestURL(kind deliveryKind, workspace, launchUUID string) (string, error) {
+	address := config.Conf.ZebrunnerHost
+	if kind == launchClose {
+		if config.Conf.OldAbortApi {
+			address += OLD_ABORT_API_PATH + "?ciRunId=" + url.QueryEscape(launchUUID)
+		} else {
+			address += fmt.Sprintf("%s:%s:abort", ABORT_API_PATH, url.PathEscape(launchUUID))
+		}
+	}
+
+	requestUrl, err := url.ParseRequestURI(address)
+	if err != nil {
+		return "", err
+	}
+	if kind == resourceUsage {
+		requestUrl.Path = USAGE_API_PATH
+	}
+	if !config.Conf.SingleTenant {
+		requestUrl.Host = workspace + "." + requestUrl.Host
+	}
+	return requestUrl.String(), nil
+}
+
+func newLaunchClose(routerUUID, workspace, launchUUID, reason string) *delivery {
 	conf := &config.Conf
 
-	if conf.ZebrunnerHost == "" {
+	if conf.ZebrunnerHost == "" || launchUUID == "" {
 		// #527: don't write error message if zebrunner url is empty in the configuration
-		return
-	}
-
-	l := log.WithFields(log.Fields{config.RouterUUID: routerUUID, "comment": reason})
-
-	abortPath := ""
-	if config.Conf.OldAbortApi {
-		abortPath = fmt.Sprintf("%s%s?ciRunId=%s", conf.ZebrunnerHost, OLD_ABORT_API_PATH, launchUUID)
-	} else {
-		abortPath = fmt.Sprintf("%s%s:%s:abort", conf.ZebrunnerHost, ABORT_API_PATH, launchUUID)
-	}
-
-	requestUrl, err := url.ParseRequestURI(abortPath)
-	if err != nil {
-		l.WithError(err).Error("Failed to parse zebrunner base url")
-		return
-	}
-
-	if !conf.SingleTenant {
-		l = l.WithField("workspace", workspace)
-		requestUrl.Host = workspace + "." + requestUrl.Host
+		return nil
 	}
 
 	requestBody := map[string]interface{}{
@@ -198,31 +188,17 @@ func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
 
 	body, err := json.Marshal(requestBody)
 	if err != nil {
-		l.WithError(err).Error("Failed to marshal abort data")
-		return
-	}
-	req, err := http.NewRequest(http.MethodPost, requestUrl.String(), bytes.NewBuffer(body))
-	if err != nil {
-		l.WithError(err).Error("Failed to create request")
-	}
-	req.SetBasicAuth(conf.ZebrunnerIntegrationUser, conf.ZebrunnerIntegrationPassword)
-	req.Header.Add("Content-Type", "application/json")
-
-	l.Trace("req: ", req)
-
-	resp, err := utils.RetryOnSendFailure(http.DefaultClient, RETRY_COUNT, time.Millisecond*250)(req)
-	if err != nil {
-		l.WithError(err).Error("Failed to send request")
-		return
+		log.WithField(config.RouterUUID, routerUUID).WithError(err).Error("Failed to marshal abort data")
+		return nil
 	}
 
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		data := map[string]interface{}{}
-		l.WithFields(log.Fields{
-			"status":   resp.Status,
-			"response": data,
-		}).Error("Failed to abort launch!")
-	} else {
-		l.Debug("launch aborted")
+	return &delivery{
+		Kind:       launchClose,
+		RouterUUID: routerUUID,
+		Workspace:  workspace,
+		LaunchUUID: launchUUID,
+		Comment:    reason,
+		Body:       body,
+		CreatedAt:  time.Now(),
 	}
 }

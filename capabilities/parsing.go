@@ -11,12 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/config"
 )
-
-// AutoUpdateVersionSuffix marks auto-update browser image tags and repositories, e.g. 119.0-auto-update.
-const AutoUpdateVersionSuffix = "-auto-update"
 
 var (
 	vendorCapsProcessor            CapsProcessor
@@ -94,11 +90,9 @@ func init() {
 		},
 		"browserVersion": {
 			ValueProcessor: func(value interface{}) interface{} {
-				// debug tags are like 125.0-debug; auto-update tags are like 119.0-auto-update.
+				// debug browser images tags should be like 125.0-debug
 				if v, ok := value.(string); ok {
-					v = strings.TrimSuffix(v, "-debug")
-					v = strings.TrimSuffix(v, AutoUpdateVersionSuffix)
-					return v
+					return strings.TrimSuffix(v, "-debug")
 				}
 				return value
 			},
@@ -184,7 +178,7 @@ func validatePlatforms(allowedPlatforms ...string) func(interface{}) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("platform not allowed")
+		return fmt.Errorf("Invalid platformName capability. The platform is not supported.")
 	}
 }
 
@@ -318,7 +312,7 @@ func ParseRequestCapabilities(body io.ReadCloser) (*RequestCaps, *Capabilities, 
 	reqCaps := &RequestCaps{}
 	err := json.NewDecoder(body).Decode(reqCaps)
 	if err != nil {
-		return nil, nil, fmt.Errorf("bad json format: %v", err)
+		return nil, nil, fmt.Errorf("Request body is not valid JSON: %v", err)
 	}
 
 	err = reqCaps.processAllCapabilititesByFunc(unpackVendorOptions)
@@ -439,7 +433,6 @@ func (c *RequestCaps) GetContainerConfiguration() (*Capabilities, error) {
 		desiredCaps := RemovePrefix(c.DesiredCapabilities, "appium")
 		err := containerConfiguration.ParseRequestCaps(desiredCaps)
 		if err != nil {
-			log.WithError(err).Warn("Failed to map config")
 			return nil, err
 		}
 	}
@@ -448,7 +441,6 @@ func (c *RequestCaps) GetContainerConfiguration() (*Capabilities, error) {
 		amCaps := RemovePrefix(c.Capabilities.AlwaysMatch, "appium")
 		err := containerConfiguration.ParseRequestCaps(amCaps)
 		if err != nil {
-			log.WithError(err).Warn("Failed to map config")
 			return nil, err
 		}
 	}
@@ -457,7 +449,6 @@ func (c *RequestCaps) GetContainerConfiguration() (*Capabilities, error) {
 		caps := RemovePrefix(fmCaps, "appium")
 		err := containerConfiguration.ParseRequestCaps(caps)
 		if err != nil {
-			log.WithError(err).Warn("Failed to map config")
 			return nil, err
 		}
 	}

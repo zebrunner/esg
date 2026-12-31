@@ -62,15 +62,15 @@ func (i Image) GetMockCapabilities() ([]*capabilities.Capabilities, error) {
 
 func GetGenericImage(genericImg string) (*Image, error) {
 	if genericImg == "" {
-		return nil, fmt.Errorf("generic image uri is empty")
+		return nil, fmt.Errorf("image is required for the test executor.")
 	}
 
 	// Basic validation
 	if strings.HasSuffix(genericImg, "/") {
-		return nil, fmt.Errorf("invalid generic image: trailing slash")
+		return nil, fmt.Errorf("Invalid test executor image: remove the trailing slash.")
 	}
 	if strings.HasPrefix(genericImg, ":") {
-		return nil, fmt.Errorf("invalid generic image: missing repository name")
+		return nil, fmt.Errorf("Invalid test executor image: repository name is missing.")
 	}
 
 	repo := genericImg
@@ -89,7 +89,7 @@ func GetGenericImage(genericImg string) (*Image, error) {
 	}
 
 	if repo == "" {
-		return nil, fmt.Errorf("invalid generic image: empty repository name")
+		return nil, fmt.Errorf("Invalid test executor image: repository name is missing.")
 	}
 
 	return &Image{
@@ -167,7 +167,7 @@ type excludeRules []string
 
 func getRules(rules string) excludeRules {
 	if rules == "" {
-		log.Trace("No exclude rules were found")
+		log.Trace("EXCLUDE_BROWSERS has no rules")
 		return nil
 	}
 
@@ -332,31 +332,6 @@ func splitRegistryAndRepositories(registry string) (regAlly string, repositories
 	return
 }
 
-func preferAutoUpdateRepositories(imageList []Image) []Image {
-	type imageKey struct {
-		browser  string
-		platform envtype.ENV_TYPE
-		tag      string
-	}
-
-	dedicated := make(map[imageKey]bool)
-	for _, image := range imageList {
-		if strings.HasSuffix(image.Tag, capabilities.AutoUpdateVersionSuffix) && image.RepositoryName == image.BrowserName+capabilities.AutoUpdateVersionSuffix {
-			dedicated[imageKey{image.BrowserName, image.Platform, image.Tag}] = true
-		}
-	}
-
-	preferred := make([]Image, 0, len(imageList))
-	for _, image := range imageList {
-		key := imageKey{image.BrowserName, image.Platform, image.Tag}
-		if image.RepositoryName == image.BrowserName && dedicated[key] {
-			continue
-		}
-		preferred = append(preferred, image)
-	}
-	return preferred
-}
-
 func ListImages(imageRepositories string, rules string) ([]Image, error) {
 	imgsCh := make(chan []Image)
 	errCh := make(chan error)
@@ -391,7 +366,7 @@ out:
 				if excludeRules.isAcceptableImage(imgStr) {
 					images = append(images, img)
 				} else {
-					log.Debug("Excluded " + imgStr + " image for task definition update")
+					log.WithField("image", imgStr).Debug("Image excluded by EXCLUDE_BROWSERS")
 				}
 			}
 		case err := <-errCh:
@@ -401,7 +376,6 @@ out:
 		}
 	}
 
-	images = preferAutoUpdateRepositories(images)
 	slices.SortFunc(images, imageComparator)
 
 	return images, nil

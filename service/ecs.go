@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -27,6 +28,8 @@ const (
 
 var (
 	progressivePause utils.ProgressivePause
+
+	ErrArtifactNotFound = errors.New("artifact not found")
 )
 
 func init() {
@@ -56,7 +59,7 @@ func CreateTaskDefinition(ctx context.Context, definitions []ecsTypes.ContainerD
 		resultTaskDefinition, err = svc.RegisterTaskDefinition(ctx, input)
 
 		if err != nil {
-			log.WithField("retry", i).WithError(err).Warn("failed to create task definition")
+			log.WithFields(log.Fields{"retry": i, "family": taskDefinitionFamily}).WithError(err).Warn("Failed to create the task definition")
 			if !strings.Contains(err.Error(), "ClientException") {
 				return nil, err
 			}
@@ -69,13 +72,13 @@ func CreateTaskDefinition(ctx context.Context, definitions []ecsTypes.ContainerD
 					Tags:        tags,
 				})
 				if tagErr != nil {
-					log.WithError(tagErr).Warn("failed to tag task definition")
+					log.WithField("family", familyRevision).WithError(tagErr).Warn("Failed to tag the task definition")
 				}
 			}
 			return taskDef, nil
 		}
 	}
-	return nil, fmt.Errorf("failed to create task definition in %v retries: %v", i, err)
+	return nil, fmt.Errorf("failed to create task definition in %v retries: %w", i, err)
 }
 
 func BuildRunTaskTags() []ecsTypes.Tag {
@@ -131,17 +134,15 @@ func StopTaskForcibly(ctx context.Context, taskId string, stopReason mapper.Stop
 
 	l := log.WithField(config.TaskIdKey, taskId)
 	var err error
-	var result *ecs.StopTaskOutput
 	for i := 0; i < 5; i++ {
 		l = l.WithField("retry", i)
 
-		result, err = svc.StopTask(ctx, stopTaskInput)
+		_, err = svc.StopTask(ctx, stopTaskInput)
 		if err != nil {
-			l.WithError(err).Debug("Failed to stop task")
+			l.WithError(err).Debug("ECS stop request failed, retrying")
 			time.Sleep(time.Duration(rand.Intn(30)) * time.Second)
 		} else {
-			l.WithField("result", result).Trace("task stopped")
-			l.Info("task stopped")
+			l.WithField("reason", stopReason).Debug("ECS accepted the task stop request")
 			return nil
 		}
 	}
@@ -150,11 +151,11 @@ func StopTaskForcibly(ctx context.Context, taskId string, stopReason mapper.Stop
 }
 
 func StopTask(ctx context.Context, mapperEntity mapper.Mapper, stopReason mapper.StoppedReason) error {
-	l := log.WithField(config.TaskIdKey, mapperEntity.TaskId).WithField(config.RouterUUID, mapperEntity.RouterUUID)
+	l := mapperEntity.LogEntry()
 
 	err := StopTaskForcibly(ctx, mapperEntity.TaskId, stopReason)
 	if err != nil {
-		l.WithError(err).Error("Failed to stop task!")
+		l.WithError(err).Error("ECS did not accept the task stop request")
 		return err
 	}
 
@@ -167,7 +168,7 @@ func StopTask(ctx context.Context, mapperEntity mapper.Mapper, stopReason mapper
 
 	err = mapper.WritedByWorker(&mapperEntity, nil, setsToDettach, stoppedSessionTTL)
 	if err != nil {
-		l.WithError(err).Error("Failed to update task's cache!")
+		l.WithError(err).Error("Failed to save the stopped session in Redis")
 		return err
 	}
 
@@ -227,7 +228,7 @@ func GeneratePreSignedURL(ctx context.Context, key string) (string, error) {
 		return "", err
 	}
 	if aws.ToInt32(res.KeyCount) == 0 {
-		return "", fmt.Errorf("the specified key does not exist: %s", key)
+		return "", fmt.Errorf("%w: %s", ErrArtifactNotFound, key)
 	}
 
 	presignClient := s3.NewPresignClient(s3Svc)

@@ -7,7 +7,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
-	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
 	envtype "github.com/zebrunner/esg/environment/envType"
@@ -18,7 +17,6 @@ import (
 const (
 	playwrightPort        int64 = 5555
 	playwrightControlPort int64 = 5556
-	playwrightCdpPort     int64 = 9222
 )
 
 // The image ships no branded channels, so chrome and edge resolve to the bundled chromium engine.
@@ -43,7 +41,7 @@ func ResolvePlaywrightBrowserType(browserName string) (string, error) {
 
 	browserType, ok := playwrightBrowserTypes[name]
 	if !ok {
-		return "", fmt.Errorf("browser is not supported on playwright platform. browserName=%s", browserName)
+		return "", fmt.Errorf("Browser %q is not supported for Playwright. Use chromium, chrome, edge, firefox, or webkit.", browserName)
 	}
 
 	return browserType, nil
@@ -51,8 +49,6 @@ func ResolvePlaywrightBrowserType(browserName string) (string, error) {
 
 func buildPlaywright(workspace string, routerUUID string, image images.Image, caps *capabilities.Capabilities) (*ExecutionEnvironment, error) {
 	conf := &config.Conf
-
-	log.Trace("caps: ", caps)
 
 	var (
 		logDir    = "/tmp/log"
@@ -72,13 +68,11 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 
 	tz, err := caps.GetTimeZone()
 	if err != nil {
-		log.WithError(err).Error("failed to parse timezone")
 		return nil, err
 	}
 
 	resolution, err := caps.GetScreenResolution()
 	if err != nil {
-		log.WithError(err).Error("failed to parse screenResolution")
 		return nil, err
 	}
 
@@ -92,7 +86,6 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 
 	browserType, err := ResolvePlaywrightBrowserType(caps.BrowserName.ToPrimitive())
 	if err != nil {
-		log.WithError(err).Error("failed to resolve playwright browser type")
 		return nil, err
 	}
 
@@ -104,7 +97,6 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 			"driver":         {ContainerPort: playwrightPort, HostPort: 0},
 			"control":        {ContainerPort: playwrightControlPort, HostPort: 0},
 			"vnc":            {ContainerPort: vncPort, HostPort: 0},
-			"devtools":       {ContainerPort: playwrightCdpPort, HostPort: 0},
 			"fileserverPort": {ContainerPort: fileserverPort, HostPort: 0},
 			"clipboardPort":  {ContainerPort: clipboardPort, HostPort: 0},
 		},
@@ -189,14 +181,12 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 	if caps.EnableVideo.ToPrimitive() {
 		videoSize, err := caps.GetVideoScreenSize(resolution)
 		if err != nil {
-			log.WithError(err).Error("failed to parse videoScreenSize")
 			return nil, err
 		}
 		recorderContainer.Env["VIDEO_SIZE"] = videoSize
 
 		frameRate, err := caps.GetFrameRate()
 		if err != nil {
-			log.WithError(err).Error("failed to parse frameRate")
 			return nil, err
 		}
 		recorderContainer.Env["FRAME_RATE"] = frameRate
@@ -221,6 +211,8 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 		Env: map[string]string{
 			"LOG_DIR":               logDir,
 			"S3_KEY_PATTERN":        fmt.Sprintf("s3://%s/%s/artifacts/test-sessions", conf.S3Bucket, workspace),
+			"S3_ARTIFACT_TAGS":      buildS3Tags(conf.S3ArtifactTags),
+			"S3_ARTIFACT_TAG_FILES": conf.S3ArtifactTagFiles,
 			"AWS_ACCESS_KEY_ID":     conf.S3AwsAccessKeyID,
 			"AWS_SECRET_ACCESS_KEY": conf.S3AwsSecretAccessKey,
 			"AWS_DEFAULT_REGION":    conf.S3Region,
@@ -252,10 +244,8 @@ func buildPlaywright(workspace string, routerUUID string, image images.Image, ca
 				"playwrightRefresh": {ContainerPort: playwrightControlPort, HostPort: 0, Path: "/refresh"},
 				"playwrightHealth":  {ContainerPort: playwrightControlPort, HostPort: 0, Path: "/health"},
 				"vnc":               {ContainerPort: vncPort, HostPort: 0, Path: "/"},
-				"devtools":          {ContainerPort: playwrightCdpPort, HostPort: 0, Path: "/"},
 				"fileserver":        {ContainerPort: fileserverPort, HostPort: 0, Path: "/"},
 				"clipboard":         {ContainerPort: clipboardPort, HostPort: 0, Path: "/"},
-				"healthcheck":       {ContainerPort: playwrightCdpPort, HostPort: 0, Path: "/"},
 				"recorderStart":     {ContainerPort: recorderdPort, HostPort: 0, Path: "/start"},
 				"recorderStop":      {ContainerPort: recorderdPort, HostPort: 0, Path: "/stop"},
 				"recorderRotate":    {ContainerPort: recorderdPort, HostPort: 0, Path: "/rotate"},

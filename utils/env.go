@@ -33,20 +33,24 @@ func ResolvePlaywrightWSEndpoint(hubURL string, e3sURL string) string {
 }
 
 func ExtractCapabilityAsString(envVars map[string]string, capability string) (string, error) {
-	zebrunnerCapsJSON, ok := envVars["ZEBRUNNER_CAPABILITIES"]
-	if !ok {
-		return "", fmt.Errorf("ZEBRUNNER_CAPABILITIES missing or invalid")
-	}
-
-	var capsMap map[string]string
-	if err := json.Unmarshal([]byte(zebrunnerCapsJSON), &capsMap); err != nil {
-		return "", fmt.Errorf("failed to parse ZEBRUNNER_CAPABILITIES: %w", err)
-	}
-
-	value := capsMap[capability]
-	if value == "" {
+	capabilitiesJSON := envVars["ZEBRUNNER_CAPABILITIES"]
+	if strings.TrimSpace(capabilitiesJSON) == "" {
 		return "", nil
 	}
 
-	return value, nil
+	var capabilities map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(capabilitiesJSON), &capabilities); err != nil {
+		return "", fmt.Errorf("ZEBRUNNER_CAPABILITIES is not a valid JSON object: %w", err)
+	}
+
+	value := capabilities[capability]
+	if string(value) == "null" {
+		return "", nil
+	}
+
+	var text string
+	if err := json.Unmarshal(value, &text); err == nil {
+		return text, nil
+	}
+	return string(value), nil
 }

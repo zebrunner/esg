@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -92,8 +93,11 @@ func getRouterBasis() *gin.Engine {
 	r.ForwardedByClientIP = true
 
 	r.Use(gin.LoggerWithFormatter(utils.TraceLogFromating), gin.Recovery())
+	if config.Conf.LogUnknownRoutes {
+		r.NoRoute(handlers.UnknownRoute)
+	}
 
-	lowLvlApi := r.Group("/api", handlers.APIError, handlers.LowLvlAuthentication)
+	lowLvlApi := r.Group("/api", handlers.AdminAudit, handlers.APIError, handlers.LowLvlAuthentication)
 	{
 		lowLvlApi.POST("/users", handlers.CreateUser)
 		lowLvlApi.DELETE("/users/:username", handlers.DeleteUser)
@@ -177,14 +181,18 @@ func CreateRouter() *gin.Engine {
 	{
 		httpHub.GET("/status", handlers.APIAuthentication, handlers.ClusterStatus)
 		httpHub.GET("/browsers", handlers.ListDrivers)
-		httpHub.GET("/logs/:session", handlers.Logs)
-		httpHub.GET("/video/:session", handlers.Video)
-		httpHub.GET("/tasks/:task/log", handlers.TaskLog)
-		httpHub.GET("/tasks/:task/status", handlers.TaskDescribe)
+		httpHub.GET("/logs/:session", handlers.APIAuthentication, handlers.Logs)
+		httpHub.GET("/video/:session", handlers.APIAuthentication, handlers.Video)
+		httpHub.GET("/tasks/:task/log", handlers.APIAuthentication, handlers.TaskLog)
+		httpHub.GET("/tasks/:task/status", handlers.APIAuthentication, handlers.TaskDescribe)
 	}
 
 	return r
 }
+
+const taskDefinitionsTimeout = time.Minute
+
+var errTaskDefinitionsUnavailable = errors.New("task-definitions service is not available")
 
 func InitClusterInfo(ctx context.Context) error {
 	_, err := service.InitAwsConfig(ctx)
@@ -199,6 +207,11 @@ func InitClusterInfo(ctx context.Context) error {
 		return err
 	}
 
+	config.Conf.CheckCapacityProviders(func(name string) bool {
+		_, ok := scalersMap[name]
+		return ok
+	})
+
 	for capacityProvider, scaler := range scalersMap {
 		environment.AddSmallestInstanceResources(scaler.InstanceResources.CPU, scaler.InstanceResources.Memory, capacityProvider)
 	}
@@ -209,17 +222,23 @@ func InitClusterInfo(ctx context.Context) error {
 	}
 
 	// wait until task definitions are updated
-	retryCount := 2
+	lastResponse := time.Now()
+	waitReported := false
 	for {
 		if ok, err := definitions.IsTaskDefinitionRefreshDone(); err != nil {
-			retryCount--
-			if retryCount <= 0 {
-				log.WithError(err).Error("Failed to get expected response from e3s definitions service")
-				return err
+			if time.Since(lastResponse) > taskDefinitionsTimeout {
+				return fmt.Errorf("%w: %w", errTaskDefinitionsUnavailable, err)
+			}
+			if !waitReported {
+				log.WithError(err).Warn("Task-definitions service is not available, retrying for 1 minute")
+				waitReported = true
 			}
 		} else if ok {
 			go definitionmap.ActualizeDefinitionsMap(time.Minute * 15)
 			break
+		} else {
+			lastResponse = time.Now()
+			waitReported = false
 		}
 
 		time.Sleep(5 * time.Second)
@@ -269,6 +288,7 @@ func main() {
 	}()
 
 	flag.Parse()
+	config.LoadFromEnv()
 
 	environment.ResolveImageOverrides()
 
@@ -277,6 +297,9 @@ func main() {
 		FullTimestamp: true,
 		DisableColors: true,
 	})
+	config.Conf.LogStartup("router")
+	config.Conf.CheckZebrunnerSettings()
+	config.Conf.CheckArtifactSettings()
 
 	if config.Conf.ProductionEnv {
 		gin.SetMode(gin.ReleaseMode)
@@ -298,8 +321,11 @@ func main() {
 	resourcesToAllocate.InitResourceWorker()
 
 	err = InitClusterInfo(initCtx)
+	if errors.Is(err, errTaskDefinitionsUnavailable) {
+		utils.ExitWithError(err, "Failed to connect to task-definitions", log.NewEntry(log.StandardLogger()))
+	}
 	if err != nil {
-		log.WithError(err).Error("Failed to init cluster info")
+		log.WithError(err).Error("Failed to initialize the cluster, starting in limited mode")
 		startMockRouter()
 	} else {
 		startRouter()
@@ -386,12 +412,12 @@ func startRouter() {
 	}
 
 	var wg sync.WaitGroup
-	for routerUUID, routerCtx := range starter.GenericCtxWorker.CtxMap {
+	for routerUUID, routerCtx := range starter.GenericCtxWorker.Active() {
 		wg.Add(1)
 		go func(routerUUID string, routerCtx context.Context) {
-			log.WithField(config.RouterUUID, routerUUID).Info("Waiting for task to start")
+			log.WithField(config.RouterUUID, routerUUID).Info("Waiting for task startup before shutdown")
 			<-routerCtx.Done()
-			log.WithField(config.RouterUUID, routerUUID).Info("Task started")
+			log.WithField(config.RouterUUID, routerUUID).Info("Task startup ended")
 			wg.Done()
 		}(routerUUID, routerCtx)
 	}
@@ -404,7 +430,7 @@ func startMockRouter() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
-	log.Infof("Starting mock listener on %s", listen)
+	log.Infof("Listening in limited mode on %s", listen)
 	go CreateMockRouter().Run(listen)
 
 	<-quit

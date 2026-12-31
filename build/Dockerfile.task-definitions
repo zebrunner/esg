@@ -1,4 +1,4 @@
-FROM golang:1.27.0-alpine
+FROM golang:1.27.5-alpine
 
 RUN apk add -U tzdata && rm -Rf /var/cache/apk/*
 
@@ -29,6 +29,8 @@ ENV AWS_TASK_ROLE=
 
 ENV S3_BUCKET=
 ENV S3_REGION=
+ENV S3_ARTIFACT_TAGS=
+ENV S3_ARTIFACT_TAG_FILES=
 ENV S3_AWS_ACCESS_KEY_ID=
 ENV S3_AWS_SECRET_ACCESS_KEY=
 

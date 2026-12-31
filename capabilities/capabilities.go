@@ -35,16 +35,12 @@ var (
 	maxVideoFrameRate int64 = 30
 )
 
-func formatError(value interface{}, cap string, capType string) string {
-	return fmt.Sprintf("invalid format for %s capability. Cannot parse \"%v\" into field of type %s", cap, value, capType)
+func typeError(cap, capType string) string {
+	return fmt.Sprintf("Invalid %s capability. Expected %s.", cap, capType)
 }
 
-func typeError(value interface{}, cap string, capType string) string {
-	return fmt.Sprintf("invalid type for %s capability. Cannot assign \"%v\" to field of type %s", cap, value, capType)
-}
-
-func malformedError(value interface{}, cap string, msg string) error {
-	return fmt.Errorf("malformed %s capability: %v. %s", cap, value, msg)
+func malformedError(cap, msg string) error {
+	return fmt.Errorf("Invalid %s capability. %s", cap, msg)
 }
 
 type Validator interface {
@@ -63,7 +59,7 @@ func (s *stringWrapper) Validate(key string, value interface{}) string {
 	if valueStr, ok := value.(string); ok {
 		s.From(valueStr)
 	} else {
-		errStr = typeError(value, key, "string")
+		errStr = typeError(key, "a string")
 	}
 
 	return errStr
@@ -85,10 +81,10 @@ func (s *mitmTypeWrapper) Validate(key string, value interface{}) string {
 		if valueStr == "full" || valueStr == "simple" {
 			s.From(valueStr)
 		} else {
-			errStr = malformedError(valueStr, "mitmType", "Bad type specified. Availiable values: full, simple").Error()
+			errStr = malformedError("mitmType", "Use full or simple.").Error()
 		}
 	} else {
-		errStr = typeError(value, key, "string")
+		errStr = typeError(key, "a string")
 	}
 
 	return errStr
@@ -107,10 +103,10 @@ type rootCACertWrapper string
 func (s *rootCACertWrapper) Validate(key string, value interface{}) string {
 	valueStr, ok := value.(string)
 	if !ok {
-		return typeError(value, key, "string")
+		return typeError(key, "a string")
 	}
 	if err := ValidateRootCACert(valueStr); err != nil {
-		return malformedError("(invalid)", key, err.Error()).Error()
+		return malformedError(key, err.Error()).Error()
 	}
 	s.From(valueStr)
 	return ""
@@ -122,12 +118,12 @@ func ValidateRootCACert(value string) error {
 		return nil
 	}
 	if len(value) > maxRootCACertSize {
-		return fmt.Errorf("value exceeds max size of %d characters", maxRootCACertSize)
+		return fmt.Errorf("The value exceeds %d characters.", maxRootCACertSize)
 	}
 
 	decoded, err := base64.StdEncoding.DecodeString(value)
 	if err != nil {
-		return fmt.Errorf("value must be a valid base64-encoded PEM certificate")
+		return fmt.Errorf("Use a valid base64-encoded PEM certificate.")
 	}
 
 	rest := decoded
@@ -135,16 +131,16 @@ func ValidateRootCACert(value string) error {
 	for len(bytes.TrimSpace(rest)) > 0 {
 		block, remaining := pem.Decode(rest)
 		if block == nil || block.Type != "CERTIFICATE" {
-			return fmt.Errorf("value must contain only PEM certificate blocks")
+			return fmt.Errorf("The value must contain only PEM certificates.")
 		}
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return fmt.Errorf("value contains an invalid X.509 certificate")
+			return fmt.Errorf("The value contains an invalid X.509 certificate.")
 		}
 		certificates++
 		rest = remaining
 	}
 	if certificates == 0 {
-		return fmt.Errorf("value must contain a PEM certificate")
+		return fmt.Errorf("The value must contain a PEM certificate.")
 	}
 
 	return nil
@@ -169,10 +165,10 @@ func (b *boolWrapper) Validate(key string, value interface{}) string {
 		if valueBool, err := strconv.ParseBool(valueStr); err == nil {
 			b.From(valueBool)
 		} else {
-			errStr = formatError(value, key, "bool")
+			errStr = typeError(key, "a boolean")
 		}
 	} else {
-		errStr = typeError(value, key, "bool")
+		errStr = typeError(key, "a boolean")
 	}
 
 	return errStr
@@ -199,10 +195,10 @@ func (i *int64Wrapper) Validate(key string, value interface{}) string {
 		if valueInt, err := strconv.ParseInt(valueStr, 10, 64); err == nil {
 			i.From(valueInt)
 		} else {
-			errStr = formatError(value, key, "int")
+			errStr = typeError(key, "an integer")
 		}
 	} else {
-		errStr = typeError(value, key, "int")
+		errStr = typeError(key, "an integer")
 	}
 
 	return errStr
@@ -228,13 +224,13 @@ func (sliceStr *sliceStringWrapper) Validate(key string, value interface{}) stri
 			if vStr, ok := v.(string); ok {
 				reqSliceStr = append(reqSliceStr, vStr)
 			} else {
-				errStr = typeError(v, key, "[]string")
+				errStr = typeError(key, "an array of strings")
 				break
 			}
 		}
 		sliceStr.From(reqSliceStr)
 	} else {
-		errStr = typeError(value, key, "[]string")
+		errStr = typeError(key, "an array of strings")
 	}
 
 	return errStr
@@ -256,7 +252,7 @@ func (m *mapStrInterfaceWrapper) Validate(key string, value interface{}) string 
 	if valueMap, ok := value.(map[string]interface{}); ok {
 		m.From(valueMap)
 	} else {
-		errStr = typeError(value, key, "map[string]interface{}")
+		errStr = typeError(key, "an object")
 	}
 
 	return errStr
@@ -283,13 +279,13 @@ func (m *mapStrStrWrapper) Validate(key string, value interface{}) string {
 			if vStr, ok := v.(string); ok {
 				valueMapStr[k] = vStr
 			} else {
-				errStr = typeError(fmt.Sprintf("%s:%v", k, v), key, "map[string]string")
+				errStr = typeError(key, "an object with string values")
 				break
 			}
 		}
 		m.From(valueMapStr)
 	} else {
-		errStr = typeError(value, key, "map[string]string")
+		errStr = typeError(key, "an object with string values")
 	}
 
 	return errStr
@@ -368,7 +364,7 @@ func (c *Capabilities) GetTimeZone() (*time.Location, error) {
 	}
 	tz, err := time.LoadLocation(c.TimeZone.ToPrimitive())
 	if err != nil {
-		return nil, malformedError(c.TimeZone, "timeZone", "Bad timezone specified")
+		return nil, malformedError("timeZone", "Use a valid time zone.")
 	}
 	return tz, nil
 }
@@ -380,12 +376,12 @@ func (c *Capabilities) GetScreenResolution() (string, error) {
 	} else if shortResolutionFormat.MatchString(c.ScreenResolution.ToPrimitive()) {
 		resolution = fmt.Sprintf("%sx24", c.ScreenResolution)
 	} else {
-		return "", malformedError(c.ScreenResolution, "screenResolution", "Correct format is WxH (1920x1080) or WxHxD (1920x1080x24)")
+		return "", malformedError("screenResolution", "Use WxH (1920x1080) or WxHxD (1920x1080x24).")
 	}
 
 	err := validateScreenResolution(resolution)
 	if err != nil {
-		return "", malformedError(c.ScreenResolution, "screenResolution", err.Error())
+		return "", malformedError("screenResolution", err.Error())
 	}
 
 	return resolution, nil
@@ -406,13 +402,13 @@ func validateScreenResolution(resolution string) error {
 
 	for i := 0; i < len(minResArrInt); i++ {
 		if minResArrInt[i] > resArrInt[i] {
-			return fmt.Errorf("min resolution is %s", strings.Join(minScreenResolution, "x"))
+			return fmt.Errorf("The minimum resolution is %s.", strings.Join(minScreenResolution, "x"))
 		}
 	}
 
 	if float64(resArrInt[0])/float64(resArrInt[1]) > float64(maxScreenAspectRation) ||
 		float64(resArrInt[1])/float64(resArrInt[0]) > float64(maxScreenAspectRation) {
-		return fmt.Errorf("max aspect ratio is 1:%[1]v or %[1]v:1", maxScreenAspectRation)
+		return fmt.Errorf("The maximum aspect ratio is 1:%[1]v or %[1]v:1.", maxScreenAspectRation)
 	}
 
 	return nil
@@ -430,12 +426,12 @@ func (c *Capabilities) GetVideoScreenSize(screenResolution string) (string, erro
 	} else if shortResolutionFormat.MatchString(c.VideoScreenSize.ToPrimitive()) {
 		videoScreenSize = c.VideoScreenSize.ToPrimitive()
 	} else {
-		return "", malformedError(c.VideoScreenSize, "videoScreenSize", "correct format is WxH (1920x1080) or WxHxD (1920x1080x24)")
+		return "", malformedError("videoScreenSize", "Use WxH (1920x1080) or WxHxD (1920x1080x24).")
 	}
 
 	err := validateVideoResolution(videoScreenSize, screenResolution)
 	if err != nil {
-		return "", malformedError(c.VideoScreenSize, "videoScreenSize", err.Error())
+		return "", malformedError("videoScreenSize", err.Error())
 	}
 
 	return videoScreenSize, nil
@@ -456,12 +452,12 @@ func validateVideoResolution(videoScreenSize, screenResolution string) error {
 
 	for i := 0; i < len(videoResArrInt); i++ {
 		if videoResArrInt[i] > resArrInt[i] {
-			return fmt.Errorf("video resolution should not be higher than screen resolution")
+			return fmt.Errorf("The video resolution must not exceed the screen resolution.")
 		}
 	}
 
 	if videoResArrInt[0]*videoResArrInt[1] > maxVideoResolutionPixels {
-		return fmt.Errorf("video max total pixels should not be higher than %v", maxVideoResolutionPixels)
+		return fmt.Errorf("The video must not exceed %v total pixels.", maxVideoResolutionPixels)
 	}
 
 	return nil
@@ -469,7 +465,7 @@ func validateVideoResolution(videoScreenSize, screenResolution string) error {
 
 func (c *Capabilities) GetFrameRate() (string, error) {
 	if c.FrameRate <= 0 || c.FrameRate.ToPrimitive() > maxVideoFrameRate {
-		return "", malformedError(c.FrameRate, "frameRate", fmt.Sprintf("Correct value should be in range [1:%v]", maxVideoFrameRate))
+		return "", malformedError("frameRate", fmt.Sprintf("Use a value from 1 to %v.", maxVideoFrameRate))
 	}
 
 	return strconv.FormatInt(c.FrameRate.ToPrimitive(), 10), nil
@@ -480,7 +476,7 @@ func (c *Capabilities) GetIdleTimeout() float64 {
 	idleTimeout := float64(c.IdleTimeout.ToPrimitive())
 	if idleTimeout > maxIdleTimeout {
 		log.WithFields(log.Fields{"idleTimeout": idleTimeout, "maxIdleTimeout": maxIdleTimeout}).
-			Warn("IdleTimeout time exceeds the maximum allowed value. IdleTimeout capability is set to permitted maximum")
+			Warn("Requested idleTimeout is too high, using the maximum")
 		c.IdleTimeout = int64Wrapper(maxIdleTimeout)
 	}
 
@@ -564,7 +560,7 @@ func (c *Capabilities) ParseRequestCaps(reqCaps map[string]interface{}) error {
 
 	var err error
 	if len(errs) > 0 {
-		err = fmt.Errorf("%s", strings.Join(errs, "\n"))
+		err = fmt.Errorf("%s", strings.Join(errs, " "))
 	} else {
 		if launchUUID, ok := c.EnvVariables["ZEBRUNNER_LAUNCH_UUID"]; ok {
 			c.LaunchUUID.From(launchUUID)
