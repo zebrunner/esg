@@ -1,7 +1,6 @@
 package zebrunner
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,9 +25,8 @@ const (
 	ABORT_API_PATH = "/api/reporting/v1/launches/uuid"
 	// TODO: delete as only all on-prem tenants will be upgraded
 	OLD_ABORT_API_PATH = "/api/reporting/api/project-test-runs/abort"
-	RETRY_COUNT        = 3
 
-	ExecutorFinishedMessage = "The test executor finished, but the launch was still open in Zebrunner, so ESG closed it. Check the executor log for details."
+	ExecutorFinishedMessage = "Test executor finished, but the launch was still in progress. Check the executor log."
 )
 
 func responseText(resp *http.Response) string {
@@ -48,12 +46,6 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 	}
 
 	l := cachedTask.LogEntry()
-
-	requestUrl, err := url.ParseRequestURI(conf.ZebrunnerHost)
-	if err != nil {
-		l.WithError(err).Error("Zebrunner URL is invalid")
-		return
-	}
 
 	if task.StartedAt == nil || task.StoppingAt == nil || cachedTask.HealthAt == nil {
 		// don't calculate timing for terminated tasks by AWS due to the missted StartedAt!
@@ -120,11 +112,8 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 	}
 
 	if !conf.SingleTenant {
-		// add workspace/tenant to the url
-		requestUrl.Host = cachedTask.Workspace + "." + requestUrl.Host
 		l = l.WithField("workspace", cachedTask.Workspace)
 	}
-	requestUrl.Path = USAGE_API_PATH
 	requestBody := map[string]interface{}{
 		"cpu":       strconv.FormatInt(cpuUsage, 10) + " millicores",
 		"memory":    strconv.FormatInt(memUsage, 10) + " MiB",
@@ -140,63 +129,57 @@ func TrackResourcesUsage(cachedTask *mapper.Mapper, task *ecsTypes.Task) {
 		l.WithError(err).Error("Failed to marshal request data")
 		return
 	}
-	req, err := http.NewRequest(http.MethodPost, requestUrl.String(), bytes.NewBuffer(body))
-	if err != nil {
-		l.WithError(err).Error("Failed to create the resource usage request")
-		return
-	}
-	req.SetBasicAuth(conf.ZebrunnerIntegrationUser, conf.ZebrunnerIntegrationPassword)
-	req.Header.Add("Content-Type", "application/json")
-
-	resp, err := utils.RetryOnSendFailure(http.DefaultClient, RETRY_COUNT, time.Millisecond*250)(req)
-	if err != nil {
-		l.WithError(err).Error("Failed to send resource usage to Zebrunner")
-		return
-	}
-
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		l.WithFields(log.Fields{"status": resp.StatusCode, "response": responseText(resp)}).Error("Zebrunner rejected the resource usage report")
-		return
-	} else {
-		l.WithField("durationSeconds", netTime).Info("Zebrunner recorded resource usage")
-	}
+	(&delivery{
+		Kind:       resourceUsage,
+		RouterUUID: cachedTask.RouterUUID,
+		Workspace:  cachedTask.Workspace,
+		LaunchUUID: cachedTask.Capabilities.LaunchUUID.ToPrimitive(),
+		Body:       body,
+		CreatedAt:  time.Now(),
+	}).queue()
 }
 
 func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
+	if d := newLaunchClose(routerUUID, workspace, launchUUID, reason); d != nil {
+		d.sendNow()
+	}
+}
+
+func QueueAbortLaunch(routerUUID, workspace, launchUUID, reason string) {
+	if d := newLaunchClose(routerUUID, workspace, launchUUID, reason); d != nil {
+		d.queue()
+	}
+}
+
+func requestURL(kind deliveryKind, workspace, launchUUID string) (string, error) {
+	address := config.Conf.ZebrunnerHost
+	if kind == launchClose {
+		if config.Conf.OldAbortApi {
+			address += OLD_ABORT_API_PATH + "?ciRunId=" + url.QueryEscape(launchUUID)
+		} else {
+			address += fmt.Sprintf("%s:%s:abort", ABORT_API_PATH, url.PathEscape(launchUUID))
+		}
+	}
+
+	requestUrl, err := url.ParseRequestURI(address)
+	if err != nil {
+		return "", err
+	}
+	if kind == resourceUsage {
+		requestUrl.Path = USAGE_API_PATH
+	}
+	if !config.Conf.SingleTenant {
+		requestUrl.Host = workspace + "." + requestUrl.Host
+	}
+	return requestUrl.String(), nil
+}
+
+func newLaunchClose(routerUUID, workspace, launchUUID, reason string) *delivery {
 	conf := &config.Conf
 
-	if conf.ZebrunnerHost == "" {
+	if conf.ZebrunnerHost == "" || launchUUID == "" {
 		// #527: don't write error message if zebrunner url is empty in the configuration
-		return
-	}
-
-	l := utils.WithLaunchUUID(log.WithFields(log.Fields{config.RouterUUID: routerUUID, "comment": reason}), launchUUID)
-
-	owner, err := mapper.FindLaunchOwner(workspace, launchUUID)
-	if err != nil {
-		l.WithError(err).Warn("Failed to find the launch owner in Redis")
-	} else if owner != "" && owner != routerUUID {
-		l.WithField("launchOwner", owner).Info("Launch was started again, skipping the abort of its previous run")
-		return
-	}
-
-	abortPath := ""
-	if config.Conf.OldAbortApi {
-		abortPath = fmt.Sprintf("%s%s?ciRunId=%s", conf.ZebrunnerHost, OLD_ABORT_API_PATH, launchUUID)
-	} else {
-		abortPath = fmt.Sprintf("%s%s:%s:abort", conf.ZebrunnerHost, ABORT_API_PATH, launchUUID)
-	}
-
-	requestUrl, err := url.ParseRequestURI(abortPath)
-	if err != nil {
-		l.WithError(err).Error("Zebrunner URL is invalid")
-		return
-	}
-
-	if !conf.SingleTenant {
-		l = l.WithField("workspace", workspace)
-		requestUrl.Host = workspace + "." + requestUrl.Host
+		return nil
 	}
 
 	requestBody := map[string]interface{}{
@@ -205,27 +188,17 @@ func AbortLaunch(routerUUID, workspace, launchUUID, reason string) {
 
 	body, err := json.Marshal(requestBody)
 	if err != nil {
-		l.WithError(err).Error("Failed to marshal abort data")
-		return
-	}
-	req, err := http.NewRequest(http.MethodPost, requestUrl.String(), bytes.NewBuffer(body))
-	if err != nil {
-		l.WithError(err).Error("Failed to create the launch abort request")
-		return
-	}
-	req.SetBasicAuth(conf.ZebrunnerIntegrationUser, conf.ZebrunnerIntegrationPassword)
-	req.Header.Add("Content-Type", "application/json")
-
-	resp, err := utils.RetryOnSendFailure(http.DefaultClient, RETRY_COUNT, time.Millisecond*250)(req)
-	if err != nil {
-		l.WithError(err).Error("Failed to send the launch abort to Zebrunner")
-		return
+		log.WithField(config.RouterUUID, routerUUID).WithError(err).Error("Failed to marshal abort data")
+		return nil
 	}
 
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		l.WithFields(log.Fields{"status": resp.StatusCode, "response": responseText(resp)}).Error("Zebrunner rejected the launch abort")
-	} else {
-		l.Info("Zebrunner accepted the launch abort")
+	return &delivery{
+		Kind:       launchClose,
+		RouterUUID: routerUUID,
+		Workspace:  workspace,
+		LaunchUUID: launchUUID,
+		Comment:    reason,
+		Body:       body,
+		CreatedAt:  time.Now(),
 	}
 }

@@ -1,9 +1,11 @@
 package definitions
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/zebrunner/esg/config"
 )
@@ -25,7 +27,9 @@ func (p ApiPath) StringUrl() string {
 }
 
 func IsTaskDefinitionRefreshDone() (bool, error) {
-	req, err := http.NewRequest(http.MethodGet, IsReadyPath.StringUrl(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, IsReadyPath.StringUrl(), nil)
 	if err != nil {
 		return false, err
 	}

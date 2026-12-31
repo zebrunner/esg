@@ -35,7 +35,7 @@ func addRecorderVariables(recorder *Container, variables map[string]string, work
 	address := variables[reportingHostVariable]
 	if address != "" && !isZebrunnerAddress(address, workspace) {
 		log.WithField(config.RouterUUID, routerUUID).WithField("workspace", workspace).
-			Warn("Live logs are disabled because the reporting server hostname differs from the configured Zebrunner host")
+			Warn("Live logs are disabled: REPORTING_SERVER_HOSTNAME does not match ZEBRUNNER_HOST")
 		recorder.Env["BASIC_AUTH"] = ""
 	}
 }

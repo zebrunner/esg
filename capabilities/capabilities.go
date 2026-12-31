@@ -476,7 +476,7 @@ func (c *Capabilities) GetIdleTimeout() float64 {
 	idleTimeout := float64(c.IdleTimeout.ToPrimitive())
 	if idleTimeout > maxIdleTimeout {
 		log.WithFields(log.Fields{"idleTimeout": idleTimeout, "maxIdleTimeout": maxIdleTimeout}).
-			Warn("IdleTimeout time exceeds the maximum allowed value. IdleTimeout capability is set to permitted maximum")
+			Warn("Requested idleTimeout is too high, using the maximum")
 		c.IdleTimeout = int64Wrapper(maxIdleTimeout)
 	}
 

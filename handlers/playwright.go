@@ -49,7 +49,7 @@ func PlaywrightAttach(c *gin.Context) {
 	driverUrl, ok := mapperEntity.Network.GetUrl("driver")
 	if !ok {
 		l.Error("Playwright connection failed: session has no browser endpoint")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": utils.WithReference("The Playwright browser is not available for this session.", mapperEntity.RouterUUID)})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": utils.WithReference("Playwright browser is not available for this session.", mapperEntity.RouterUUID)})
 		return
 	}
 
@@ -95,7 +95,7 @@ func PlaywrightRefresh(c *gin.Context) {
 	var req playwrightRefreshRequest
 	if c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.Error(utils.InvalidArgErr(fmt.Errorf("The request body is invalid. Check the JSON format."), err.Error())).SetType(gin.ErrorTypePublic)
+			c.Error(utils.InvalidArgErr(fmt.Errorf("Request body is not valid JSON."), err.Error())).SetType(gin.ErrorTypePublic)
 			return
 		}
 	}
@@ -116,7 +116,7 @@ func PlaywrightRefresh(c *gin.Context) {
 	locked, err := utilsmap.AcquireExpiringLock(c.Request.Context(), lockKey, lockOwner, playwrightRefreshLockTTL)
 	if err != nil {
 		l.WithError(err).Error("Playwright refresh: failed to acquire refresh lock")
-		c.Error(utils.UnknownErr(fmt.Errorf("The browser could not be refreshed because ESG cannot reach its session storage."))).SetType(gin.ErrorTypePublic)
+		c.Error(utils.UnknownErr(fmt.Errorf("Browser refresh failed: ESG session storage is not available."))).SetType(gin.ErrorTypePublic)
 		return
 	}
 	if !locked {
@@ -260,17 +260,17 @@ func playwrightRefreshErr(err error) *utils.SeleniumError {
 		if controlErr.StatusCode == http.StatusConflict {
 			return playwrightRefreshConflictErr()
 		}
-		return utils.UnknownErr(fmt.Errorf("The browser could not be refreshed: %s.", utils.CleanDetails(controlErr.Message)), controlErr.Error())
+		return utils.UnknownErr(fmt.Errorf("Browser refresh failed: %s.", utils.CleanDetails(controlErr.Message)), controlErr.Error())
 	}
 
-	return utils.UnknownErr(fmt.Errorf("The browser could not be refreshed because it did not respond."), err.Error())
+	return utils.UnknownErr(fmt.Errorf("Browser refresh failed: the browser is not responding."), err.Error())
 }
 
 func playwrightRefreshConflictErr() *utils.SeleniumError {
 	return &utils.SeleniumError{
 		ResponseStatus: http.StatusConflict,
 		Name:           "browser refresh in progress",
-		MainErr:        fmt.Errorf("Another browser refresh is already running for this session."),
+		MainErr:        fmt.Errorf("Browser refresh is already in progress for this session."),
 	}
 }
 
@@ -292,9 +292,13 @@ func keepPlaywrightSessionAlive(ctx context.Context, routerUUID string, idleTime
 			return
 		case <-ticker.C:
 			updated, err := mapper.UpdateAccessedAt(routerUUID, time.Now())
-			if err != nil {
-				l.WithError(err).Warn("Playwright keep-alive stopped, the session may close as idle")
+			if mapper.IsNotFound(err) {
+				l.Debug("Playwright keep-alive stopped because the session no longer exists")
 				return
+			}
+			if err != nil {
+				l.WithError(err).Warn("Failed to save the last activity of a connected Playwright session, retrying")
+				continue
 			}
 			if !updated {
 				l.Debug("Playwright keep-alive stopped because the session ended")

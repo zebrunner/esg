@@ -151,29 +151,29 @@ func (m Mapper) StopMessage() string {
 	}
 	switch m.StopReason {
 	case SessionIdleTimeout:
-		return fmt.Sprintf("The session was closed because it received no commands for %s (idleTimeout). Increase idleTimeout if the test needs longer pauses.", utils.FormatDuration(time.Duration(m.IdleTimeout)*time.Second))
+		return fmt.Sprintf("Session closed after %s without commands (idleTimeout).", utils.FormatDuration(time.Duration(m.IdleTimeout)*time.Second))
 	case TaskMaxTimeout:
 		if m.Capabilities != nil {
-			return fmt.Sprintf("ESG stopped the run because it reached the time limit of %s (maxTimeout). Increase maxTimeout if the run needs more time.", utils.FormatDuration(time.Duration(m.Capabilities.MaxTimeout)*time.Second))
+			return fmt.Sprintf("Run stopped after reaching the %s time limit (maxTimeout).", utils.FormatDuration(time.Duration(m.Capabilities.MaxTimeout)*time.Second))
 		}
-		return "ESG stopped the run because it reached the time limit (maxTimeout)."
+		return "Run stopped after reaching the time limit (maxTimeout)."
 	case TaskUnhealthy:
 		if m.Capabilities == nil || !strings.EqualFold(m.Capabilities.PlatformName.ToPrimitive(), envtype.GENERIC.String()) {
-			return "ESG stopped the session because the browser stopped responding. It may have frozen or run out of memory."
+			return "Session stopped because the browser was not responding."
 		}
-		return "ESG stopped the run because the test executor stopped responding."
+		return "Run stopped because the test executor was not responding."
 	case TaskStartupFailure:
-		return "The session or test executor could not start."
+		return "Session or test executor failed to start."
 	case TaskLost:
-		return "The run stopped because ESG lost its session data. The test did not cause this."
+		return "Run stopped because ESG lost its session data."
 	case TaskCrashed:
-		return "The run stopped unexpectedly."
+		return "Run stopped unexpectedly."
 	case TaskAborted:
-		return "The run was canceled."
+		return "Run was canceled."
 	case TaskFinished:
-		return "The session has already finished."
+		return "Session has already finished."
 	default:
-		return "The session has already stopped."
+		return "Session has already stopped."
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -202,6 +203,10 @@ func CreateRouter() *gin.Engine {
 	return r
 }
 
+const taskDefinitionsTimeout = time.Minute
+
+var errTaskDefinitionsUnavailable = errors.New("task-definitions service is not available")
+
 func InitClusterInfo(ctx context.Context) error {
 	_, err := service.InitAwsConfig(ctx)
 	if err != nil {
@@ -230,17 +235,23 @@ func InitClusterInfo(ctx context.Context) error {
 	}
 
 	// wait until task definitions are updated
-	retryCount := 2
+	lastResponse := time.Now()
+	waitReported := false
 	for {
 		if ok, err := definitions.IsTaskDefinitionRefreshDone(); err != nil {
-			retryCount--
-			if retryCount <= 0 {
-				log.WithError(err).Error("Task definitions service did not respond")
-				return err
+			if time.Since(lastResponse) > taskDefinitionsTimeout {
+				return fmt.Errorf("%w: %w", errTaskDefinitionsUnavailable, err)
+			}
+			if !waitReported {
+				log.WithError(err).Warn("Task-definitions service is not available, retrying for 1 minute")
+				waitReported = true
 			}
 		} else if ok {
 			go definitionmap.ActualizeDefinitionsMap(time.Minute * 15)
 			break
+		} else {
+			lastResponse = time.Now()
+			waitReported = false
 		}
 
 		time.Sleep(5 * time.Second)
@@ -323,6 +334,9 @@ func main() {
 	resourcesToAllocate.InitResourceWorker()
 
 	err = InitClusterInfo(initCtx)
+	if errors.Is(err, errTaskDefinitionsUnavailable) {
+		utils.ExitWithError(err, "Failed to connect to task-definitions", log.NewEntry(log.StandardLogger()))
+	}
 	if err != nil {
 		log.WithError(err).Error("Failed to initialize the cluster, starting in limited mode")
 		startMockRouter()
@@ -411,7 +425,7 @@ func startRouter() {
 	}
 
 	var wg sync.WaitGroup
-	for routerUUID, routerCtx := range starter.GenericCtxWorker.CtxMap {
+	for routerUUID, routerCtx := range starter.GenericCtxWorker.Active() {
 		wg.Add(1)
 		go func(routerUUID string, routerCtx context.Context) {
 			log.WithField(config.RouterUUID, routerUUID).Info("Waiting for task startup before shutdown")

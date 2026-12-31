@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/cachemaps/loginlimiter"
 	"github.com/zebrunner/esg/cachemaps/mapper"
@@ -146,6 +147,8 @@ func requestReference(c *gin.Context) string {
 func logFailure(l *log.Entry, status int, message string) {
 	if status >= http.StatusInternalServerError {
 		l.Error(message)
+	} else if status == http.StatusNotFound {
+		l.Info(message)
 	} else {
 		l.Warn(message)
 	}
@@ -169,7 +172,7 @@ func APIError(c *gin.Context) {
 
 	if apiErr == nil {
 		log.WithError(c.Errors.Last()).Warn("Unexpected error in an API request")
-		apiErr = utils.InternalApiErr("An unknown error occurred in ESG. Give the reference ID to your ESG administrator.", c.Errors.Last())
+		apiErr = utils.InternalApiErr("Internal ESG error.", c.Errors.Last())
 	}
 
 	l := log.NewEntry(log.StandardLogger())
@@ -244,7 +247,7 @@ func SeleniumError(c *gin.Context) {
 
 	if seErr == nil {
 		l.WithError(c.Errors.Last()).Warn("Unexpected error in a client request")
-		seErr = utils.UnknownErr(fmt.Errorf("An unknown error occurred in ESG. Give the reference ID to your ESG administrator."))
+		seErr = utils.UnknownErr(fmt.Errorf("Internal ESG error."))
 	}
 
 	if user, _, ok := c.Request.BasicAuth(); ok {
@@ -260,23 +263,30 @@ func SeleniumError(c *gin.Context) {
 	})
 	if queued {
 		l.Debug("Session is queued")
+	} else if seErr.ResponseStatus == http.StatusConflict && c.FullPath() == "/tasks/:uuid" {
+		l.Debug("Run has already stopped")
 	} else {
-		logFailure(l, seErr.ResponseStatus, fmt.Sprintf("ESG answered a client request with an error (HTTP %d)", seErr.ResponseStatus))
+		logFailure(l, seErr.ResponseStatus, fmt.Sprintf("Client request failed (HTTP %d)", seErr.ResponseStatus))
 	}
 
 	seErr.SendEncodedResponse(c, enableDebug, reference)
 }
 
-func ValidateGenericMapperPresence(c *gin.Context) {
-	uuid := c.Param("uuid")
+func findSession(id string) (*mapper.Mapper, error) {
+	if !isValidUUID(id) {
+		return nil, redis.Nil
+	}
+	return mapper.Find(id)
+}
 
+func ValidateGenericMapperPresence(c *gin.Context) {
 	var seErr *utils.SeleniumError
-	mapperEntity, err := mapper.Find(uuid)
+	mapperEntity, err := findSession(c.Param("uuid"))
 
 	if err != nil && !mapper.IsNotFound(err) {
-		seErr = utils.UnknownErr(fmt.Errorf("The session is not available because ESG cannot reach its session storage."))
+		seErr = utils.UnknownErr(fmt.Errorf("ESG session storage is not available."))
 	} else if err != nil || mapperEntity == nil {
-		seErr = utils.NoSuchSessionErr(fmt.Errorf("The session was not found. It may have ended some time ago, or the session ID is wrong."))
+		seErr = utils.NoSuchSessionErr(fmt.Errorf("Session not found or expired."))
 	} else if mapperEntity.Status == mapper.Stopped {
 		seErr = utils.SessionStoppedErr(fmt.Errorf("%s", mapperEntity.StopMessage()))
 	}
@@ -296,16 +306,18 @@ func ValidateGenericMapperPresence(c *gin.Context) {
 }
 
 func ValidateMapperPresence(c *gin.Context) {
-	uuid := c.Param("uuid")
-
 	var seErr *utils.SeleniumError
-	mapperEntity, err := mapper.Find(uuid)
+	mapperEntity, err := findSession(c.Param("uuid"))
 	if err != nil && !mapper.IsNotFound(err) {
-		seErr = utils.UnknownErr(fmt.Errorf("The session is not available because ESG cannot reach its session storage."))
+		seErr = utils.UnknownErr(fmt.Errorf("ESG session storage is not available."))
 	} else if err != nil || mapperEntity == nil {
-		seErr = utils.NoSuchSessionErr(fmt.Errorf("The session was not found. It may have ended some time ago, or the session ID is wrong."))
+		seErr = utils.NoSuchSessionErr(fmt.Errorf("Session not found or expired."))
+	} else if mapperEntity.StopReason == mapper.TaskCrashed && c.Request.Method == http.MethodDelete && c.FullPath() == "/session/:uuid" {
+		c.JSON(http.StatusOK, gin.H{"value": nil})
+		c.Abort()
+		return
 	} else if mapperEntity.Status == mapper.Queued {
-		seErr = utils.NoSuchSessionErr(fmt.Errorf("The session is still starting and cannot receive commands yet."))
+		seErr = utils.NoSuchSessionErr(fmt.Errorf("Session is still starting."))
 	} else if mapperEntity.Status == mapper.Stopped {
 		seErr = utils.SessionStoppedErr(fmt.Errorf("%s", mapperEntity.StopMessage()))
 	}
@@ -328,7 +340,7 @@ func ValidateMapperPresence(c *gin.Context) {
 func ValidateSessionStatus(c *gin.Context) {
 	mapperEntity := c.MustGet(config.RouterUUID).(*mapper.Mapper)
 	if mapperEntity.SessionID == "" {
-		seErr := utils.NoSuchSessionErr(fmt.Errorf("The session was not found or is not ready."))
+		seErr := utils.NoSuchSessionErr(fmt.Errorf("Session not found or not ready."))
 		c.Error(seErr).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
@@ -340,7 +352,7 @@ func ValidateSessionStatus(c *gin.Context) {
 func APIAuthentication(c *gin.Context) {
 	username, password, ok := c.Request.BasicAuth()
 	if !ok {
-		c.Error(utils.AuthApiErr("Provide a username and password.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.AuthApiErr("Username and password are required.")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
@@ -371,7 +383,7 @@ func APIAuthentication(c *gin.Context) {
 	if err != nil {
 		log.WithError(err).WithField("client", c.ClientIP()).Warn("Failed to resolve workspace")
 
-		c.Error(utils.AuthApiErr("The username or password is incorrect.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.AuthApiErr("Wrong username or password.")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
@@ -398,7 +410,7 @@ func LowLvlAuthentication(c *gin.Context) {
 	if !ok {
 		securityLog(c, EventAdminLoginFailed).Warn("Auth credentials not found")
 
-		c.Error(utils.AuthApiErr("Provide a username and password.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.AuthApiErr("Username and password are required.")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
@@ -407,7 +419,7 @@ func LowLvlAuthentication(c *gin.Context) {
 	if accessKey == "" {
 		log.WithField("client", c.ClientIP()).Error("Admin API is disabled because API_ACCESS_KEY is not set")
 
-		c.Error(utils.AuthApiErr("The admin API is disabled.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.AuthApiErr("Admin API is disabled.")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
@@ -417,7 +429,7 @@ func LowLvlAuthentication(c *gin.Context) {
 	if !usernameValid || !passwordValid {
 		securityLog(c, EventAdminLoginFailed).WithField("user", username).Warn("Failed to authenticate user")
 
-		c.Error(utils.AuthApiErr("The username or password is incorrect.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.AuthApiErr("Wrong username or password.")).SetType(gin.ErrorTypePublic)
 		c.Abort()
 		return
 	}
@@ -429,7 +441,7 @@ func loginFailureMessage(apiErr *utils.APIError) string {
 	if apiErr == db.ErrUserDeactivated {
 		return apiErr.Message
 	}
-	return "The username or password is incorrect."
+	return "Wrong username or password."
 }
 
 func secureEqual(actual, expected string) bool {

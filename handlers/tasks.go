@@ -21,6 +21,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/zebrunner/esg/cachemaps/loginlimiter"
 	"github.com/zebrunner/esg/cachemaps/mapper"
+	"github.com/zebrunner/esg/cachemaps/utilsmap"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
 	"github.com/zebrunner/esg/db"
@@ -31,6 +32,14 @@ import (
 	"github.com/zebrunner/esg/utils"
 	"github.com/zebrunner/esg/zebrunner"
 	"golang.org/x/net/websocket"
+)
+
+const (
+	browserService          = "browser"
+	stopReasonLockPrefix    = "stop-reason-check:"
+	stopReasonLockTTL       = 10 * time.Second
+	stopReasonAttempts      = 3
+	stopReasonAttemptsPause = 2 * time.Second
 )
 
 func Create(c *gin.Context) {
@@ -48,7 +57,7 @@ func Create(c *gin.Context) {
 		// Hotfix: Selenium java client don't send request with credentials without this sleep.
 		// Remove with full migration to Selenium 4.0
 		time.Sleep(500 * time.Millisecond)
-		c.Error(utils.AuthErr(fmt.Errorf("Provide a username and password."))).SetType(gin.ErrorTypePublic)
+		c.Error(utils.AuthErr(fmt.Errorf("Username and password are required."))).SetType(gin.ErrorTypePublic)
 		return
 	}
 	l = l.WithField("user", user)
@@ -92,7 +101,7 @@ func Create(c *gin.Context) {
 	reqCaps, configurationCaps, err := capabilities.ParseRequestCapabilities(c.Request.Body)
 	if err != nil {
 		cancel()
-		c.Error(utils.InvalidArgErr(fmt.Errorf("The session capabilities are invalid"), err.Error())).SetType(gin.ErrorTypePublic)
+		c.Error(utils.InvalidArgErr(fmt.Errorf("Invalid capabilities"), err.Error())).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -110,7 +119,7 @@ func Create(c *gin.Context) {
 			c.Error(utils.CreationErr(fmt.Errorf("%s", clientErr.Message))).SetType(gin.ErrorTypePublic)
 			return
 		}
-		c.Error(utils.CreationErr(fmt.Errorf("The execution environment could not be prepared"), err.Error())).SetType(gin.ErrorTypePublic)
+		c.Error(utils.CreationErr(fmt.Errorf("Failed to prepare the environment"), err.Error())).SetType(gin.ErrorTypePublic)
 		return
 	}
 	l = l.WithField("family", env.TaskDefinitionFamily).WithField(config.RouterUUID, routerUUID)
@@ -216,7 +225,7 @@ func Proxy(c *gin.Context) {
 	url, ok := mapperEntity.Network.GetUrl("driver")
 	if !ok {
 		mapperEntity.LogEntry().Error("Session has no driver endpoint")
-		c.Error(utils.UnknownErr(fmt.Errorf("This session has no running browser that can receive commands."))).SetType(gin.ErrorTypePublic)
+		c.Error(utils.UnknownErr(fmt.Errorf("Session has no browser."))).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -231,7 +240,7 @@ func Proxy(c *gin.Context) {
 			r.URL.Host, r.URL.Path = url.Host, path.Clean(url.Path+r.URL.Path)
 			r.URL.Scheme = "http"
 		},
-		ErrorHandler: proxyErrorHandler(c, "browser", http.StatusInternalServerError, "The browser did not respond to the command. It may have crashed or run out of memory."),
+		ErrorHandler: proxyErrorHandler(c, browserService, http.StatusInternalServerError, "Browser is not responding. It may have crashed or run out of memory."),
 		ModifyResponse: func(response *http.Response) error {
 			contentType := response.Header.Get("Content-Type")
 			if contentType != "application/json; charset=utf-8" && contentType != "" {
@@ -260,7 +269,7 @@ func ProxyMitm(c *gin.Context) {
 	url, ok := mapperEntity.Network.GetUrl("proxyHandlerPort")
 	if !ok {
 		mapperEntity.LogEntry().Error("Session has no proxyHandlerPort endpoint")
-		c.Error(utils.UnknownErr(fmt.Errorf("This session was started without the network proxy. Set the mitm capability to true to use it."))).SetType(gin.ErrorTypePublic)
+		c.Error(utils.UnknownErr(fmt.Errorf("Network proxy is not enabled for this session. Set the mitm capability to true."))).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -271,7 +280,7 @@ func ProxyMitm(c *gin.Context) {
 			r.Host = url.Host
 			r.URL.Path = getRemainingPath(r.URL.Path)
 		},
-		ErrorHandler: proxyErrorHandler(c, "proxy", http.StatusBadGateway, "The network proxy (mitm) of this session did not respond."),
+		ErrorHandler: proxyErrorHandler(c, "proxy", http.StatusBadGateway, "Network proxy (mitm) is not responding."),
 	}).ServeHTTP(c.Writer, c.Request)
 }
 
@@ -413,10 +422,25 @@ func MarkAsFinished(c *gin.Context) {
 		}
 		message := executorEndMessage(current)
 		l.WithFields(log.Fields{config.TaskIdKey: current.TaskId, "message": message}).Debug("Test executor reported the end of its run")
+		if message != zebrunner.ExecutorFinishedMessage {
+			saveStopDetails(mapperEntity, message)
+		}
 		zebrunner.AbortLaunch(mapperEntity.RouterUUID, mapperEntity.Workspace, mapperEntity.Capabilities.LaunchUUID.ToPrimitive(), utils.WithReference(message, mapperEntity.RouterUUID))
 	}()
 
 	c.JSON(http.StatusNoContent, gin.H{})
+}
+
+func saveStopDetails(m *mapper.Mapper, details string) {
+	err := mapper.UpdateSession(m.RouterUUID, func(entity *mapper.Mapper) error {
+		if entity.StopDetails == "" {
+			entity.StopDetails = details
+		}
+		return nil
+	})
+	if err != nil && !mapper.IsNotFound(err) {
+		m.LogEntry().WithError(err).Warn("Failed to save the stop reason in Redis")
+	}
 }
 
 func Vnc(c *gin.Context) {
@@ -475,20 +499,22 @@ func Logs(c *gin.Context) {
 
 	routerUUID := c.Param("session")
 	if !isValidResourceID(c, routerUUID) {
-		c.Error(utils.NotFoundApiErr("The session log was not found or is not ready.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.NotFoundApiErr("Session log not found or not ready yet.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	logFile := strings.Join([]string{workspace, "artifacts", "test-sessions", routerUUID, "session.log"}, "/")
 	presignedUrl, err := service.GeneratePreSignedURL(c.Request.Context(), logFile)
 	if err != nil {
-		log.WithError(err).WithFields(log.Fields{
-			"workspace":       workspace,
-			"remote":          c.ClientIP(),
-			config.RouterUUID: routerUUID,
-		}).Error("Failed to create a download link for the session log")
+		if !errors.Is(err, service.ErrArtifactNotFound) {
+			log.WithError(err).WithFields(log.Fields{
+				"workspace":       workspace,
+				"remote":          c.ClientIP(),
+				config.RouterUUID: routerUUID,
+			}).Error("Failed to create a download link for the session log")
+		}
 
-		c.Error(artifactURLErr(err, "The session log was not found or is not ready.")).SetType(gin.ErrorTypePublic)
+		c.Error(artifactURLErr(err, "Session log not found or not ready yet.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -504,20 +530,22 @@ func Video(c *gin.Context) {
 
 	routerUUID := c.Param("session")
 	if !isValidResourceID(c, routerUUID) {
-		c.Error(utils.NotFoundApiErr("The session video was not found or is not ready.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.NotFoundApiErr("Session video not found or not ready yet.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	videoFile := strings.Join([]string{workspace, "artifacts", "test-sessions", routerUUID, "video.mp4"}, "/")
 	presignedUrl, err := service.GeneratePreSignedURL(c.Request.Context(), videoFile)
 	if err != nil {
-		log.WithError(err).WithFields(log.Fields{
-			"workspace":       workspace,
-			"remote":          c.ClientIP(),
-			config.RouterUUID: routerUUID,
-		}).Error("Failed to create a download link for the session video")
+		if !errors.Is(err, service.ErrArtifactNotFound) {
+			log.WithError(err).WithFields(log.Fields{
+				"workspace":       workspace,
+				"remote":          c.ClientIP(),
+				config.RouterUUID: routerUUID,
+			}).Error("Failed to create a download link for the session video")
+		}
 
-		c.Error(artifactURLErr(err, "The session video was not found or is not ready.")).SetType(gin.ErrorTypePublic)
+		c.Error(artifactURLErr(err, "Session video not found or not ready yet.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -533,20 +561,22 @@ func TaskLog(c *gin.Context) {
 
 	routerUUID := c.Param("task")
 	if !isValidResourceID(c, routerUUID) {
-		c.Error(utils.NotFoundApiErr("The task log was not found or is not ready.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.NotFoundApiErr("Task log not found or not ready yet.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	logFile := strings.Join([]string{workspace, "artifacts", "launches", routerUUID, "console.log"}, "/")
 	presignedUrl, err := service.GeneratePreSignedURL(c.Request.Context(), logFile)
 	if err != nil {
-		log.WithError(err).WithFields(log.Fields{
-			"workspace":       workspace,
-			"remote":          c.ClientIP(),
-			config.RouterUUID: routerUUID,
-		}).Error("Failed to create a download link for the task log")
+		if !errors.Is(err, service.ErrArtifactNotFound) {
+			log.WithError(err).WithFields(log.Fields{
+				"workspace":       workspace,
+				"remote":          c.ClientIP(),
+				config.RouterUUID: routerUUID,
+			}).Error("Failed to create a download link for the task log")
+		}
 
-		c.Error(artifactURLErr(err, "The task log was not found or is not ready.")).SetType(gin.ErrorTypePublic)
+		c.Error(artifactURLErr(err, "Task log not found or not ready yet.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -557,13 +587,13 @@ func TaskDescribe(c *gin.Context) {
 	isAdmin := c.GetBool(AdminAuthKey)
 	workspace := c.GetString(AuthWorkspaceKey)
 	if !isAdmin && workspace == "" {
-		c.Error(utils.AuthApiErr("Provide a username and password.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.AuthApiErr("Username and password are required.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	routerUUID := c.Param("task")
 	if !isValidResourceID(c, routerUUID) {
-		c.Error(utils.NotFoundApiErr("The task was not found or its status has expired.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.NotFoundApiErr("Task not found or expired.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -575,14 +605,14 @@ func TaskDescribe(c *gin.Context) {
 		c.Set(config.RouterUUID, mapperEntity)
 	}
 	if err != nil && !mapper.IsNotFound(err) {
-		apiErr = utils.InternalApiErr("The session is not available because ESG cannot reach its session storage.", err)
+		apiErr = utils.InternalApiErr("ESG session storage is not available.", err)
 	} else if err != nil || mapperEntity == nil {
-		apiErr = utils.NotFoundApiErr("The task was not found or its status has expired.")
+		apiErr = utils.NotFoundApiErr("Task not found or expired.")
 	} else if denied {
 		securityLog(c, EventWorkspaceMismatch).WithField(config.RouterUUID, routerUUID).Warn("Task status requested from another workspace")
-		apiErr = utils.NotFoundApiErr("The task was not found or its status has expired.")
+		apiErr = utils.NotFoundApiErr("Task not found or expired.")
 	} else if mapperEntity.Status == mapper.Queued {
-		apiErr = utils.NotFoundApiErr("The task is still starting.")
+		apiErr = utils.NotFoundApiErr("Task is still starting.")
 	} else if mapperEntity.Status == mapper.Stopped {
 		apiErr = utils.NotFoundApiErr(mapperEntity.StopMessage())
 	}
@@ -596,13 +626,13 @@ func TaskDescribe(c *gin.Context) {
 
 	if err != nil {
 		mapperEntity.LogEntry().WithField("workspace", workspace).WithError(err).Error("Failed to retrieve ECS task status")
-		c.Error(utils.InternalApiErr("The task status is not available because ESG could not get it from the cluster.", err)).
+		c.Error(utils.InternalApiErr("Failed to get the task status from AWS.", err)).
 			SetType(gin.ErrorTypePublic)
 		return
 	}
 
 	if len(result.Tasks) == 0 {
-		c.Error(utils.NotFoundApiErr("The task no longer exists in the cluster.")).SetType(gin.ErrorTypePublic)
+		c.Error(utils.NotFoundApiErr("Task no longer exists in the cluster.")).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -613,14 +643,14 @@ func artifactWorkspace(c *gin.Context) (string, *utils.APIError) {
 	if c.GetBool(AdminAuthKey) {
 		workspace := c.Query("workspace")
 		if workspace == "" || strings.Contains(workspace, "/") {
-			return "", &utils.APIError{Status: http.StatusBadRequest, Message: "Provide a valid workspace query parameter."}
+			return "", &utils.APIError{Status: http.StatusBadRequest, Message: "Query parameter workspace is missing or invalid."}
 		}
 		return workspace, nil
 	}
 
 	workspace := c.GetString(AuthWorkspaceKey)
 	if workspace == "" {
-		return "", utils.AuthApiErr("Provide a username and password.")
+		return "", utils.AuthApiErr("Username and password are required.")
 	}
 	return workspace, nil
 }
@@ -629,7 +659,7 @@ func artifactURLErr(err error, notFoundMessage string) *utils.APIError {
 	if errors.Is(err, service.ErrArtifactNotFound) {
 		return utils.NotFoundApiErr(notFoundMessage)
 	}
-	return utils.InternalApiErr("ESG could not get the file from its storage.", err)
+	return utils.InternalApiErr("Failed to get the file from S3.", err)
 }
 
 func isValidResourceID(c *gin.Context, value string) bool {
@@ -661,7 +691,7 @@ func Downloads(c *gin.Context) {
 		req.Host = url.Host
 		req.URL.Path = getRemainingPath(req.URL.Path)
 	}
-	proxy := &httputil.ReverseProxy{Director: director, ErrorHandler: proxyErrorHandler(c, "file server", http.StatusBadGateway, "The file download service of this session did not respond.")}
+	proxy := &httputil.ReverseProxy{Director: director, ErrorHandler: proxyErrorHandler(c, "file server", http.StatusBadGateway, "File download service is not responding.")}
 
 	proxy.ServeHTTP(c.Writer, c.Request)
 }
@@ -671,7 +701,7 @@ func Clipboard(c *gin.Context) {
 	url, ok := mapperEntity.Network.GetUrl("clipboard")
 	if !ok {
 		mapperEntity.LogEntry().Error("Session has no clipboard endpoint")
-		c.Error(utils.UnknownErr(fmt.Errorf("The clipboard is not available for this session."))).SetType(gin.ErrorTypePublic)
+		c.Error(utils.UnknownErr(fmt.Errorf("Clipboard is not available for this session."))).SetType(gin.ErrorTypePublic)
 		return
 	}
 
@@ -681,7 +711,7 @@ func Clipboard(c *gin.Context) {
 			req.URL.Host = url.Host
 			req.Host = url.Host
 		},
-		ErrorHandler: proxyErrorHandler(c, "clipboard", http.StatusBadGateway, "The clipboard service of this session did not respond."),
+		ErrorHandler: proxyErrorHandler(c, "clipboard", http.StatusBadGateway, "Clipboard service is not responding."),
 	}
 	proxy.ServeHTTP(c.Writer, c.Request)
 }
@@ -701,7 +731,7 @@ func Devtools(c *gin.Context) {
 		req.Host = url.Host
 		req.URL.Path = getRemainingPath(req.URL.Path)
 	}
-	proxy := &httputil.ReverseProxy{Director: director, ErrorHandler: proxyErrorHandler(c, "devtools", http.StatusBadGateway, "The DevTools service of this session did not respond.")}
+	proxy := &httputil.ReverseProxy{Director: director, ErrorHandler: proxyErrorHandler(c, "devtools", http.StatusBadGateway, "DevTools is not responding.")}
 	proxy.ServeHTTP(c.Writer, c.Request)
 }
 
@@ -727,6 +757,11 @@ func proxyErrorHandler(c *gin.Context, service string, status int, message strin
 			l.Info("Client disconnected")
 		} else {
 			l.Error("Session service did not respond")
+			if service == browserService {
+				if reason := browserStopReason(r.Context(), c.MustGet(config.RouterUUID).(*mapper.Mapper)); reason != "" {
+					message = reason
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(status)
@@ -738,4 +773,52 @@ func proxyErrorHandler(c *gin.Context, service string, status int, message strin
 		}
 		_ = json.NewEncoder(w).Encode(driverError)
 	}
+}
+
+func browserStopReason(ctx context.Context, m *mapper.Mapper) string {
+	if m.StopDetails != "" {
+		return m.StopDetails
+	}
+	locked, err := utilsmap.AcquireExpiringLock(ctx, stopReasonLockPrefix+m.RouterUUID, uuid.NewString(), stopReasonLockTTL)
+	if err != nil || !locked {
+		return ""
+	}
+
+	for i := 1; i <= stopReasonAttempts; i++ {
+		describeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		result, err := service.DescribeTask(describeCtx, m.TaskId)
+		cancel()
+		if err != nil || len(result.Tasks) == 0 {
+			return ""
+		}
+		if message, known := browserStopMessage(*m, &result.Tasks[0]); known {
+			if message != "" {
+				saveStopDetails(m, message)
+			}
+			return message
+		}
+		if i < stopReasonAttempts {
+			select {
+			case <-ctx.Done():
+				return ""
+			case <-time.After(stopReasonAttemptsPause):
+			}
+		}
+	}
+	return ""
+}
+
+func browserStopMessage(m mapper.Mapper, task *ecsTypes.Task) (message string, known bool) {
+	if aws.ToString(task.StoppedReason) == string(mapper.TaskFinished) {
+		return "", true
+	}
+	if reason, ok := mapper.ParseStopReason(aws.ToString(task.StoppedReason)); ok {
+		m.StopReason = reason
+		return m.StopMessage(), true
+	}
+	if aws.ToString(task.DesiredStatus) != "STOPPED" && aws.ToString(task.LastStatus) != "STOPPED" {
+		return "", false
+	}
+	failure := utils.DescribeTaskFailure(task)
+	return failure.Message, failure.ClientCause
 }

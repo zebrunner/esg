@@ -147,7 +147,7 @@ func init() {
 	flag.StringVar(&Conf.S3AwsAccessKeyID, "s3-aws-access-key-id", "", "Access key for S3 bucket")
 	flag.StringVar(&Conf.S3AwsSecretAccessKey, "s3-aws-secret-access-key", "", "Secret key for S3 bucket")
 
-	flag.StringVar(&Conf.LogLevel, "log-level", "debug", "Desired log level. Valid levels: `panic`, `fatal`, `error`, `warning`, `info`, `debug`, `trace`")
+	flag.StringVar(&Conf.LogLevel, "log-level", "info", "Desired log level. Valid levels: `panic`, `fatal`, `error`, `warning`, `info`, `debug`, `trace`")
 	flag.StringVar(&Conf.AwsLogsGroup, "aws-logs-group", "", "Aws cloud watch logs group")
 
 	flag.Float64Var(&Conf.ReserveInstancesPercent, "reserve-instances-percent", 0.25, "Reserved cluster capacity quota during scale up and down operations")
@@ -228,8 +228,9 @@ func (c *Config) ParseLogLevel() logrus.Level {
 		return logrus.TraceLevel
 	default:
 		if c.LogLevel != "" {
-			logrus.WithField("logLevel", c.LogLevel).Warn("Unknown LOG_LEVEL, using debug")
+			logrus.WithField("logLevel", c.LogLevel).Warn("Unknown LOG_LEVEL, using info")
 		}
-		return logrus.DebugLevel
+		c.RecorderLogLvl = "info"
+		return logrus.InfoLevel
 	}
 }

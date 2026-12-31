@@ -56,14 +56,15 @@ func InitRedisClusterConnection() error {
 	waitReported = false
 	for {
 		res, err := RedisCluster.ClusterInfo(context.Background()).Result()
-		if strings.Contains(res, "cluster_state:ok") {
+		if err == nil && strings.Contains(res, "cluster_state:ok") {
+			err = pingRedisMasters()
+		} else if err == nil {
+			err = fmt.Errorf("cluster state is not ok")
+		}
+		if err == nil {
 			time.Sleep(5 * time.Second)
 			log.Info("Connected to Redis")
 			break
-		}
-
-		if err == nil {
-			err = fmt.Errorf("cluster state is not ok")
 		}
 
 		if time.Since(clusterInitStartTime) > clusterInitDuration {
@@ -77,10 +78,20 @@ func InitRedisClusterConnection() error {
 		} else {
 			log.WithError(err).Debug("Redis cluster is not ready, retrying")
 		}
+		RedisCluster.ReloadState(context.Background())
 		time.Sleep(time.Second)
 	}
 
 	return nil
+}
+
+func pingRedisMasters() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	return RedisCluster.ForEachMaster(ctx, func(ctx context.Context, master *redis.Client) error {
+		return master.Ping(ctx).Err()
+	})
 }
 
 func InitDBConnection(connectionString string) error {

@@ -15,6 +15,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
+	"github.com/zebrunner/esg/cachemaps/mapper"
 	"github.com/zebrunner/esg/cachemaps/resourcesToAllocate"
 	"github.com/zebrunner/esg/capabilities"
 	"github.com/zebrunner/esg/config"
@@ -22,6 +23,8 @@ import (
 	"github.com/zebrunner/esg/service"
 	"github.com/zebrunner/esg/utils"
 )
+
+const runTaskTimeout = 2 * time.Minute
 
 type registerWaitRequest struct {
 	mu                sync.Mutex
@@ -34,26 +37,48 @@ type registerWaitRequest struct {
 
 func registrationFailure(err error, caps *capabilities.Capabilities) *utils.ClientError {
 	noCapacity := func(details string) *utils.ClientError {
-		return &utils.ClientError{Message: "The ESG cluster had no free capacity. Too many runs may be active.", Details: details, ClientCause: true}
+		return &utils.ClientError{Message: "No free capacity in the ESG cluster.", Details: details, ClientCause: true}
 	}
 	reason := err.Error()
 	switch reason {
 	case "RESOURCE:MEMORY", "RESOURCE:CPU":
-		return noCapacity(fmt.Sprintf("The cluster did not have enough free capacity (%s). This run needs a server with %d CPU units and %d MiB of memory free.", reason, caps.Cpu.ToPrimitive(), caps.Memory.ToPrimitive()))
+		return noCapacity(fmt.Sprintf("No server has enough free resources (%s). Required: %d CPU units, %d MiB of memory.", reason, caps.Cpu.ToPrimitive(), caps.Memory.ToPrimitive()))
 	case "RESOURCE:ENI", "RESOURCE:PORTS":
-		return noCapacity(fmt.Sprintf("The servers in the cluster had no free network ports or interfaces for another run (%s).", reason))
+		return noCapacity(fmt.Sprintf("No server has free network ports or interfaces (%s).", reason))
 	}
 	if strings.Contains(reason, "Tasks provisioning capacity limit exceeded") {
-		return noCapacity("Too many runs were already waiting for a server in the cluster. AWS limits how many runs can wait at the same time.")
+		return noCapacity("AWS limit of tasks waiting for a server is reached.")
+	}
+	if isPermanentAwsError(err) {
+		return &utils.ClientError{Message: "Failed to start because of an ESG configuration error. Contact your ESG administrator.", Details: utils.AwsErrorMessage(err) + "."}
 	}
 	if strings.Contains(reason, "ThrottlingException: Rate exceeded") {
-		return &utils.ClientError{Details: "AWS limited the number of requests because too many runs were started at the same time."}
+		return &utils.ClientError{Details: "AWS request rate limit is reached."}
 	}
 	var awsErr smithy.APIError
 	if errors.As(err, &awsErr) {
 		return &utils.ClientError{Details: utils.AwsErrorMessage(err) + "."}
 	}
-	return &utils.ClientError{Details: fmt.Sprintf("AWS could not place the run on a server. AWS reason: %s.", utils.CleanDetails(reason))}
+	return &utils.ClientError{Details: fmt.Sprintf("AWS could not start the task: %s.", utils.CleanDetails(reason))}
+}
+
+func isPermanentAwsError(err error) bool {
+	var awsErr smithy.APIError
+	if !errors.As(err, &awsErr) {
+		return false
+	}
+	switch awsErr.ErrorCode() {
+	case "AccessDeniedException", "ClusterNotFoundException":
+		return true
+	}
+	return false
+}
+
+func sleepOrDone(ctx context.Context, duration time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(duration):
+	}
 }
 
 // getPlacementStrategy returns the placement strategy based on retry attempt
@@ -135,16 +160,22 @@ out:
 		waitRequest.mu.Lock()
 		waitRequest.attempts++
 		waitRequest.mu.Unlock()
-		resultRunTask, err := svc.RunTask(ctx, runTaskInput)
+		runCtx, cancelRun := context.WithTimeout(context.WithoutCancel(ctx), runTaskTimeout)
+		resultRunTask, err := svc.RunTask(runCtx, runTaskInput)
+		cancelRun()
 		if err != nil {
 			outputErr = err
 			sleepRateLimit = time.Duration(5+rand.Intn(10)) * time.Second
 
 			errStr := err.Error()
-			if errStr == "ClientException: TaskDefinition not found." {
+			if strings.Contains(errStr, "ClientException: TaskDefinition not found") {
 				essentialError = fmt.Errorf("image not found: '%s'", env.TaskDefinitionFamily)
 				break out
-			} else if errStr == "ClientException: Tasks provisioning capacity limit exceeded." || strings.Contains(errStr, "ThrottlingException: Rate exceeded") {
+			} else if isPermanentAwsError(err) {
+				l.WithError(err).Error("Failed to start the task, check ESG permissions in AWS")
+				essentialError = registrationFailure(err, env.Capabilities)
+				break out
+			} else if strings.Contains(errStr, "Tasks provisioning capacity limit exceeded") || strings.Contains(errStr, "ThrottlingException: Rate exceeded") {
 				sleepRateLimit = time.Duration(15+rand.Intn(15)) * time.Second
 			}
 		} else if len(resultRunTask.Failures) != 0 {
@@ -157,7 +188,16 @@ out:
 
 		if outputErr == nil {
 			l.Debug("ECS accepted the task registration")
-			utils.SendToChanIfNotBlocked(waitRequest.ResponseCh, aws.ToString(resultRunTask.Tasks[0].TaskArn))
+			taskArn := aws.ToString(resultRunTask.Tasks[0].TaskArn)
+			if ctx.Err() != nil {
+				stopUnusedTask(l, taskArn)
+			} else {
+				select {
+				case waitRequest.ResponseCh <- taskArn:
+				case <-ctx.Done():
+					stopUnusedTask(l, taskArn)
+				}
+			}
 
 			if resourceAllocationEntity != nil {
 				go func(rta *resourcesToAllocate.ResourcesToAllocate) {
@@ -193,16 +233,16 @@ out:
 			retryLog.Debug("Retrying task registration")
 		}
 		if resourceAllocationEntity == nil {
-			go func() {
-				resourceAllocationEntity = env.GetAllocationResources(routerUUID)
-				err := resourcesToAllocate.AddEntity(resourceAllocationEntity)
+			resourceAllocationEntity = env.GetAllocationResources(routerUUID)
+			go func(rta *resourcesToAllocate.ResourcesToAllocate) {
+				err := resourcesToAllocate.AddEntity(rta)
 				if err != nil {
 					l.WithError(err).Error("Failed to save the capacity request in Redis")
 				}
-			}()
+			}(resourceAllocationEntity)
 		}
 
-		time.Sleep(sleepRateLimit)
+		sleepOrDone(ctx, sleepRateLimit)
 	}
 
 	utils.SendToChanIfNotBlocked(waitRequest.EssentialErrCh, essentialError)
@@ -214,6 +254,15 @@ out:
 				l.WithError(err).Error("Failed to remove the capacity request from Redis")
 			}
 		}(resourceAllocationEntity)
+	}
+}
+
+func stopUnusedTask(l *log.Entry, taskArn string) {
+	taskId := taskArn[strings.LastIndex(taskArn, "/")+1:]
+	l = l.WithField(config.TaskIdKey, taskId)
+	l.Info("Stopping a task that was registered after startup ended")
+	if err := service.StopTaskForcibly(context.Background(), taskId, mapper.TaskStartupFailure); err != nil {
+		l.WithError(err).Error("Failed to stop the unused task, it may still be running")
 	}
 }
 

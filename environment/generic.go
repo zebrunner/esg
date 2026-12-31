@@ -80,11 +80,12 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 	}
 
 	if caps.RepositoryUrl == "" {
-		return nil, fmt.Errorf("Set repositoryUrl for the test executor.")
+		return nil, fmt.Errorf("repositoryUrl is required for the test executor.")
 	}
 
 	cloneCommand := fmt.Sprintf("git clone --progress --depth=1 --single-branch %s %s %s", branchArg, caps.RepositoryUrl, workDir)
 	//fmt.Printf("cloneCommand: %s\n", cloneCommand)
+	cloneCommand = fmt.Sprintf(`%[1]s || { echo "Clone failed, trying once more in 5 seconds"; sleep 5; %[1]s; }`, cloneCommand)
 
 	downloadUrls, extractErr := utils.ExtractCapabilityAsString(caps.EnvVariables.ToPrimitive(), "zebrunner:downloadUrls")
 	if extractErr != nil {
@@ -153,7 +154,7 @@ func buildGeneric(workspace string, routerUUID string, image images.Image, caps 
 	}
 
 	if caps.LaunchCommand == "" {
-		return nil, fmt.Errorf("Set launchCommand for the test executor.")
+		return nil, fmt.Errorf("launchCommand is required for the test executor.")
 	}
 	launchCommand := caps.LaunchCommand
 

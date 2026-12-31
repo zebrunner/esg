@@ -312,7 +312,7 @@ func ParseRequestCapabilities(body io.ReadCloser) (*RequestCaps, *Capabilities, 
 	reqCaps := &RequestCaps{}
 	err := json.NewDecoder(body).Decode(reqCaps)
 	if err != nil {
-		return nil, nil, fmt.Errorf("The request body is not valid JSON: %v", err)
+		return nil, nil, fmt.Errorf("Request body is not valid JSON: %v", err)
 	}
 
 	err = reqCaps.processAllCapabilititesByFunc(unpackVendorOptions)

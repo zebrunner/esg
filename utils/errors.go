@@ -53,7 +53,7 @@ func TooManyRequestsApiErr(message string) *APIError {
 func InvalidApiRequestErr(message string) *APIError {
 	return &APIError{
 		Status:  http.StatusBadRequest,
-		Message: fmt.Sprintf("The request body is invalid. %v", message),
+		Message: fmt.Sprintf("Invalid request body: %v", message),
 	}
 }
 

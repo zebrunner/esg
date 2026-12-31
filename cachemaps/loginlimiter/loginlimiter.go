@@ -12,10 +12,9 @@ import (
 )
 
 const (
-	keyPrefix = "auth-fail:"
-	window    = time.Minute
-	ipLimit   = 500
-	userLimit = 500
+	keyPrefix    = "auth-fail:"
+	window       = time.Minute
+	failureLimit = 500
 )
 
 var incrementScript = redis.NewScript(`
@@ -26,43 +25,27 @@ end
 return count
 `)
 
-type counter struct {
-	key   string
-	limit int64
-}
-
 func Blocked(ctx context.Context, ip, user string) bool {
-	for _, c := range counters(ip, user) {
-		count, err := config.RedisCluster.Get(ctx, c.key).Int64()
-		if err != nil {
-			if !errors.Is(err, redis.Nil) {
-				log.WithError(err).Warn("Failed to read failed login counter")
-			}
-			continue
+	count, err := config.RedisCluster.Get(ctx, failureKey(ip, user)).Int64()
+	if err != nil {
+		if !errors.Is(err, redis.Nil) {
+			log.WithError(err).Warn("Failed to read failed login counter")
 		}
-		if count >= c.limit {
-			return true
-		}
+		return false
 	}
-	return false
+	return count >= failureLimit
 }
 
 func RecordFailure(ctx context.Context, ip, user string) {
-	for _, c := range counters(ip, user) {
-		err := incrementScript.Run(ctx, config.RedisCluster, []string{c.key}, window.Milliseconds()).Err()
-		if err != nil {
-			log.WithError(err).Warn("Failed to increment failed login counter")
-		}
+	err := incrementScript.Run(ctx, config.RedisCluster, []string{failureKey(ip, user)}, window.Milliseconds()).Err()
+	if err != nil {
+		log.WithError(err).Warn("Failed to increment failed login counter")
 	}
 }
 
-func counters(ip, user string) []counter {
-	result := make([]counter, 0, 2)
-	if user != "" {
-		result = append(result, counter{keyPrefix + "user:" + user, userLimit})
-	}
+func failureKey(ip, user string) string {
 	if ip != "" && strings.TrimSpace(config.Conf.TrustedProxies) != "" {
-		result = append(result, counter{keyPrefix + "ip:" + ip, ipLimit})
+		return keyPrefix + "ip:" + ip
 	}
-	return result
+	return keyPrefix + "user:" + user
 }

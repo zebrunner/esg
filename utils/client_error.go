@@ -52,13 +52,13 @@ func CleanDetails(text string) string {
 func AwsErrorMessage(err error) string {
 	var awsErr smithy.APIError
 	if !errors.As(err, &awsErr) {
-		return "ESG could not get a valid answer from AWS"
+		return "No valid response from AWS"
 	}
 	switch code := awsErr.ErrorCode(); code {
 	case "ClientException", "InvalidParameterException":
 		return "AWS rejected the request: " + CleanDetails(awsErr.ErrorMessage())
 	case "AccessDeniedException", "UnauthorizedOperation", "UnrecognizedClientException", "ExpiredTokenException":
-		return fmt.Sprintf("The ESG server does not have the required AWS permissions (%s)", code)
+		return fmt.Sprintf("ESG has no required AWS permissions (%s)", code)
 	default:
 		return fmt.Sprintf("AWS returned the error %s", code)
 	}

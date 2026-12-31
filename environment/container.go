@@ -163,7 +163,7 @@ func calculateResources(env *ExecutionEnvironment, resourcesArr ...*resourceCalc
 		if !isCpuOk || !isMemoryOk {
 			r.Container.Res = Resources{-1, -1}
 			return &utils.ClientError{
-				Message: "The ESG servers are too small for this session. Contact your ESG administrator.",
+				Message: "ESG servers are too small for this session. Contact your ESG administrator.",
 				Details: fmt.Sprintf("The servers in the cluster are too small for this session. The %s container needs at least %d CPU units and %d MiB of memory, but only %d CPU units and %d MiB are available.", r.Container.Name, r.MinimumRes.Cpu, r.MinimumRes.Memory, resourcesLeft.Cpu, resourcesLeft.Memory),
 			}
 		}

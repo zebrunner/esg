@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -41,6 +42,12 @@ func init() {
 type CtxWorker struct {
 	ctxMutex sync.Mutex
 	CtxMap   map[string]context.Context
+}
+
+func (ctxWorker *CtxWorker) Active() map[string]context.Context {
+	ctxWorker.ctxMutex.Lock()
+	defer ctxWorker.ctxMutex.Unlock()
+	return maps.Clone(ctxWorker.CtxMap)
 }
 
 func (ctxWorker *CtxWorker) append(routerUUID string, ctx context.Context) {
@@ -90,12 +97,12 @@ type phase struct {
 }
 
 func (p phase) failure(err error) *utils.ClientError {
-	message := "Startup failed because of an unknown error. Give the reference ID to your ESG administrator."
+	message := "Startup failed: unknown error."
 	switch p.name {
 	case "network_setup":
-		message = "Startup failed because ESG could not connect to the server that runs this session."
+		message = "Startup failed: ESG could not get the server address."
 	case "webdriver_startup":
-		message = "The browser did not answer the session request."
+		message = "Browser did not respond to the session request."
 	}
 	return utils.AsClientError(err, message)
 }
@@ -114,7 +121,7 @@ func missingImageMessage(caps *capabilities.Capabilities) string {
 	if platform := caps.PlatformName.ToPrimitive(); platform != "" {
 		name += " on platform " + platform
 	}
-	return fmt.Sprintf("ESG has no image for %s. Check the browser name and version.", name)
+	return fmt.Sprintf("No image found for %s. Check the browser name and version.", name)
 }
 
 func (s *startBasis) appendPhase(name string, run func(context.Context) (*utils.SeleniumError, error)) {
@@ -128,16 +135,16 @@ func (s *startBasis) addPhaseTime(name string, started time.Time) {
 func (s *startBasis) containersStatus(status string) string {
 	switch status {
 	case "PROVISIONING":
-		return "AWS had not added a free server to the ESG cluster yet."
+		return "waiting for a free server."
 	case "PENDING", "ACTIVATING":
-		return "A server was found, but the containers had not started yet."
+		return "server found, containers not started."
 	case "RUNNING":
 		if s.Env.Type == envtype.GENERIC {
-			return "The containers were created, but the test executor container was not ready yet."
+			return "containers started, test executor not ready."
 		}
-		return "The containers were running, but the browser was not ready yet."
+		return "containers started, browser not ready."
 	}
-	return "AWS had not reported that the containers started."
+	return "no container status from AWS."
 }
 
 func (s *startBasis) readServerWait(request *waitRequest) {
@@ -180,11 +187,11 @@ func (t stepTimes) String() string {
 
 func (s *startBasis) startupInterrupted(ctx context.Context, status string) *utils.SeleniumError {
 	if ctx.Err() == context.Canceled {
-		return utils.CreationErr(fmt.Errorf("Startup was canceled because the client disconnected."))
+		return utils.CreationErr(fmt.Errorf("Startup canceled: client disconnected."))
 	}
-	subject := "The browser session"
+	subject := "Browser session"
 	if s.Env.Type == envtype.GENERIC {
-		subject = "The test executor"
+		subject = "Test executor"
 	}
 	attempts := ""
 	if count := s.MapperEntity.RegistrationAttempts; count > 1 {
@@ -193,15 +200,15 @@ func (s *startBasis) startupInterrupted(ctx context.Context, status string) *uti
 	s.addStepTime(s.phaseName, time.Since(s.phaseStarted))
 
 	message := fmt.Sprintf("%s did not start within %s.", subject, utils.FormatDuration(config.Conf.ServiceStartupTimeout))
-	details := fmt.Sprintf("Status at that time%s: %s", attempts, status)
+	details := fmt.Sprintf("Last state%s: %s", attempts, status)
 	if times := s.stepTimes.String(); times != "" {
 		details += fmt.Sprintf(" Time used: %s.", times)
 	}
 	if s.lastFailure != nil {
 		if s.lastFailure.ClientCause {
-			message += " Last problem: " + s.lastFailure.Message
+			message += " Last error: " + s.lastFailure.Message
 		}
-		details += " Problem details: " + s.lastFailure.Error()
+		details += " Details: " + s.lastFailure.Error()
 	}
 	return utils.CreationErr(fmt.Errorf("%s", message), details)
 }
@@ -212,22 +219,6 @@ func (s *startBasis) registerTaskPhase(ctx context.Context) (*utils.SeleniumErro
 	var essentialReason, nonEssential error
 	select {
 	case <-ctx.Done():
-		l := s.Log
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(10)*time.Second)
-			defer cancel()
-			select {
-			case <-ctx.Done():
-				return
-			case taskArn := <-waitRequest.ResponseCh:
-				taskId := strings.Split(taskArn, "/")[2]
-				l.WithField(config.TaskIdKey, taskId).Warn("Task registered after startup ended")
-				if err := service.StopTaskForcibly(context.Background(), taskId, mapper.TaskStartupFailure); err != nil {
-					l.WithField(config.TaskIdKey, taskId).WithError(err).Error("Failed to stop the unused task, it may still be running")
-				}
-				return
-			}
-		}()
 	case essentialReason = <-waitRequest.EssentialErrCh:
 	case nonEssential = <-waitRequest.NonEssentialErrCh:
 	case taskArn = <-waitRequest.ResponseCh:
@@ -253,7 +244,11 @@ func (s *startBasis) registerTaskPhase(ctx context.Context) (*utils.SeleniumErro
 		return nil, nil
 	}
 	if ctx.Err() != nil {
-		return s.startupInterrupted(ctx, "ESG had not found a free server yet."), nil
+		return s.startupInterrupted(ctx, "waiting for a free server."), nil
+	}
+	var setupFailure *utils.ClientError
+	if errors.As(essentialReason, &setupFailure) {
+		return utils.CreationErr(fmt.Errorf("%s", setupFailure.Message), setupFailure.Error()), nil
 	}
 	if essentialReason != nil {
 		return utils.CreationErr(fmt.Errorf("%s", missingImageMessage(s.Env.Capabilities)), essentialReason.Error()), nil
@@ -261,7 +256,7 @@ func (s *startBasis) registerTaskPhase(ctx context.Context) (*utils.SeleniumErro
 	if nonEssential != nil {
 		return nil, nonEssential
 	}
-	return utils.CreationErr(fmt.Errorf("Startup failed because the ESG cluster did not confirm that the run started."), "AWS accepted the run but did not return its task ID."), nil
+	return utils.CreationErr(fmt.Errorf("Startup failed: AWS did not return the task ID."), "RunTask response has no task ID."), nil
 }
 
 func (s *startBasis) startTaskPhase(ctx context.Context) (essential *utils.SeleniumError, nonEssential error) {
@@ -292,7 +287,7 @@ func (s *startBasis) setNetworkPhase(ctx context.Context) (essential *utils.Sele
 	waitRequest := instanceWorker.waitForInstance(ctx, s.Task)
 	select {
 	case <-ctx.Done():
-		essential = s.startupInterrupted(ctx, "The containers were running, but ESG did not have the network address of their server yet.")
+		essential = s.startupInterrupted(ctx, "containers started, server address not received.")
 		return
 	case essentialReason := <-waitRequest.EssentialErrCh:
 		essential = utils.CreationErr(fmt.Errorf("%s", phase{name: "network_setup"}.failure(essentialReason).Message), essentialReason.Error())
@@ -322,11 +317,11 @@ func (s *startBasis) startDriverPhase(ctx context.Context) (essential *utils.Sel
 	waitRequest := selenium.WaitForSessionStart(ctx, s.Env.Network, s.DriverReqCaps, s.Log)
 	select {
 	case <-ctx.Done():
-		essential = s.startupInterrupted(ctx, "The browser container was running, but the browser had not created the session yet.")
+		essential = s.startupInterrupted(ctx, "browser started, session not created.")
 		return
 	case essentialReason := <-waitRequest.EssentialErrCh:
 		if ctx.Err() != nil {
-			return s.startupInterrupted(ctx, "The browser container was running, but the browser had not created the session yet."), nil
+			return s.startupInterrupted(ctx, "browser started, session not created."), nil
 		}
 		essential = utils.CreationErr(fmt.Errorf("%s", phase{name: "webdriver_startup"}.failure(essentialReason).Message), essentialReason.Error())
 		return
@@ -357,7 +352,7 @@ func (s *startBasis) startDriverPhase(ctx context.Context) (essential *utils.Sel
 func (s *startBasis) waitPlaywrightReadyPhase(ctx context.Context) (essential *utils.SeleniumError, nonEssential error) {
 	_, err := playwright.WaitReady(ctx, s.Env.Network)
 	if err != nil {
-		failure := s.startupInterrupted(ctx, utils.AsClientError(err, "The Playwright container is running, but its browser service did not respond.").Error())
+		failure := s.startupInterrupted(ctx, utils.AsClientError(err, "Playwright browser is not responding.").Error())
 		failure.DebugInfo = append(failure.DebugInfo, err.Error())
 		return failure, nil
 	}
@@ -380,6 +375,26 @@ func (s *startBasis) setHostPort() error {
 	return nil
 }
 
+const cancelCheckInterval = 5 * time.Second
+
+func cancelStartupOnAbort(ctx context.Context, routerUUID string, cancelStartup context.CancelFunc) {
+	ticker := time.NewTicker(cancelCheckInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		if m, err := mapper.Find(routerUUID); err == nil && m.StopReason == mapper.TaskAborted {
+			cancelStartup()
+			return
+		}
+	}
+}
+
 type genericStarter struct {
 	basis        *startBasis
 	finalizeFunc func(basis *startBasis)
@@ -396,7 +411,12 @@ func (starter genericStarter) StartService(startupTime context.Context) (map[str
 			starter.basis.Log.WithError(err).Warn("Failed to save the launch owner in Redis")
 		}
 	}
+	startupTime, cancelStartup := context.WithCancel(startupTime)
+	go cancelStartupOnAbort(genericCtx, starter.basis.MapperEntity.RouterUUID, cancelStartup)
 	go func() {
+		defer genericCtxCancel()
+		defer cancelStartup()
+
 		// create new task definition for generic task
 		started := time.Now()
 		taskDefinition, err := service.CreateTaskDefinition(genericCtx, starter.basis.Env.ContainerDefinitions(), starter.basis.Env.Volume(), starter.basis.Env.TaskDefinitionFamily, starter.basis.Env.TaskRoleArn)
@@ -405,9 +425,9 @@ func (starter genericStarter) StartService(startupTime context.Context) (map[str
 		if err != nil {
 			l.WithError(err).Error("Failed to create the executor task definition")
 			starter.basis.MapperEntity.StopReason = mapper.TaskStartupFailure
-			message := "The test executor could not be set up because the ESG cluster did not accept it. Contact your ESG administrator."
+			message := "Failed to create the test executor task. Contact your ESG administrator."
 			if reason, rejected := strings.CutPrefix(utils.AwsErrorMessage(err), "AWS rejected the request: "); rejected {
-				message = fmt.Sprintf("The test executor settings are not valid: %s. Check the image name, CPU, memory, and environment variables.", reason)
+				message = fmt.Sprintf("Invalid test executor settings: %s. Check the image, CPU, memory, and environment variables.", reason)
 			}
 			starter.basis.MapperEntity.StopDetails = message
 			starter.basis.MapperEntity.StartupDuration = time.Since(starter.basis.ServiceStart)
@@ -415,8 +435,6 @@ func (starter genericStarter) StartService(startupTime context.Context) (map[str
 			basicStarter(starter).finalizeOnFailure()
 			zebrunner.AbortLaunch(starter.basis.MapperEntity.RouterUUID, starter.basis.MapperEntity.Workspace,
 				starter.basis.Env.Capabilities.LaunchUUID.ToPrimitive(), utils.WithReference(starter.basis.MapperEntity.StopDetails, starter.basis.MapperEntity.RouterUUID))
-
-			genericCtxCancel()
 			return
 		}
 		starter.basis.addPhaseTime("task_definition", started)
@@ -433,8 +451,6 @@ func (starter genericStarter) StartService(startupTime context.Context) (map[str
 			zebrunner.AbortLaunch(starter.basis.MapperEntity.RouterUUID, starter.basis.MapperEntity.Workspace,
 				starter.basis.Env.Capabilities.LaunchUUID.ToPrimitive(), utils.WithReference(startErr.MainErr.Error(), starter.basis.MapperEntity.RouterUUID))
 		}
-		// stop generic context
-		genericCtxCancel()
 	}()
 
 	return gin.H{"taskId": starter.basis.MapperEntity.RouterUUID}, nil
@@ -479,10 +495,11 @@ func (starter basicStarter) StartService(startupTime context.Context) (map[strin
 			me, _ := mapper.Find(starter.basis.MapperEntity.RouterUUID)
 			var exitError *utils.SeleniumError
 			executorFinished := me != nil && me.StopReason == mapper.TaskFinished
-			if essential != nil && !executorFinished {
+			aborted := me != nil && me.StopReason == mapper.TaskAborted
+			if essential != nil && !executorFinished && !aborted {
 				starter.basis.MapperEntity.StopReason = mapper.TaskStartupFailure
 				exitError = essential
-			} else if me != nil && (me.StopReason == mapper.TaskAborted || me.StopReason == mapper.TaskFinished) {
+			} else if aborted || executorFinished {
 				starter.basis.MapperEntity.StopReason = me.StopReason
 				var cloneFailure *utils.ClientError
 				if executorFinished && errors.As(nonEssential, &cloneFailure) && cloneFailure.CloneFailed {
@@ -491,7 +508,7 @@ func (starter basicStarter) StartService(startupTime context.Context) (map[strin
 				exitError = utils.CreationErr(fmt.Errorf("%s", starter.basis.MapperEntity.StopMessage()))
 			} else if starter.basis.Request.Context().Err() != nil {
 				starter.basis.MapperEntity.StopReason = mapper.TaskStartupFailure
-				exitError = utils.CreationErr(fmt.Errorf("Startup was canceled because the client disconnected."))
+				exitError = utils.CreationErr(fmt.Errorf("Startup canceled: client disconnected."))
 			}
 
 			if exitError != nil {
@@ -549,7 +566,7 @@ func (starter basicStarter) StartService(startupTime context.Context) (map[strin
 		}
 	}
 
-	return nil, utils.UnknownErr(fmt.Errorf("Startup failed because of an unknown error. Give the reference ID to your ESG administrator."))
+	return nil, utils.UnknownErr(fmt.Errorf("Startup failed: unknown error."))
 }
 
 func (starter basicStarter) finalizeOnFailure() {
@@ -618,6 +635,7 @@ func GetServiceStarter(env *environment.ExecutionEnvironment, workspace string, 
 				} else if actuallMapperEntity.Status == mapper.Stopped {
 					s.MapperEntity.Status = actuallMapperEntity.Status
 					s.MapperEntity.StopReason = actuallMapperEntity.StopReason
+					s.MapperEntity.StopDetails = actuallMapperEntity.StopDetails
 				} else {
 					s.MapperEntity.StopReason = actuallMapperEntity.StopReason
 					s.MapperEntity.Status = mapper.Stopped

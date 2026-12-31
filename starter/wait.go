@@ -42,6 +42,27 @@ type waitWorker struct {
 	requests map[string]*waitRequest
 }
 
+func (w *waitWorker) activeRequests() map[string]*waitRequest {
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	active := make(map[string]*waitRequest, len(w.requests))
+	for taskId, request := range w.requests {
+		if request.ctx.Err() != nil {
+			delete(w.requests, taskId)
+			continue
+		}
+		active[taskId] = request
+	}
+	return active
+}
+
+func (w *waitWorker) remove(taskId string) {
+	mutex.Lock()
+	defer mutex.Unlock()
+	delete(w.requests, taskId)
+}
+
 func (w *waitWorker) start() {
 	svc := ecs.NewFromConfig(service.AwsCfg)
 
@@ -58,22 +79,14 @@ func (w *waitWorker) start() {
 		}
 		ctx, cancel = context.WithTimeout(context.Background(), service.AwsCallTimeout)
 
-		if len(w.requests) == 0 {
+		requests := w.activeRequests()
+		if len(requests) == 0 {
 			continue
-		}
-
-		for k, v := range w.requests {
-			select {
-			case <-v.ctx.Done():
-				delete(w.requests, k)
-			default:
-				continue
-			}
 		}
 
 		// Construct pages with 100 or fewer elements for requests. 100 is an AWS limitation for Describe* requests
 		var taskIds []string
-		for k := range w.requests {
+		for k := range requests {
 			taskIds = append(taskIds, k)
 		}
 
@@ -92,14 +105,13 @@ func (w *waitWorker) start() {
 				continue
 			}
 
-			if len(output.Failures) != 0 {
-				log.WithField("failures", output.Failures).Error("Failed to get the status of starting tasks from ECS")
-				continue
-			}
-
-			if len(output.Tasks) == 0 {
-				log.Error("ECS returned no status for starting tasks")
-				continue
+			for _, failure := range output.Failures {
+				l := log.WithFields(log.Fields{"task": aws.ToString(failure.Arn), "reason": aws.ToString(failure.Reason)})
+				if aws.ToString(failure.Reason) == "MISSING" {
+					l.Debug("ECS does not know a starting task yet")
+				} else {
+					l.Warn("ECS could not return the status of a starting task")
+				}
 			}
 
 			tasks = append(tasks, output.Tasks...)
@@ -110,7 +122,7 @@ func (w *waitWorker) start() {
 			task := &tasks[i]
 			taskId := strings.Split(aws.ToString(task.TaskArn), "/")[2]
 			l := log.WithField(config.TaskIdKey, taskId)
-			req, ok := w.requests[taskId]
+			req, ok := requests[taskId]
 			if !ok {
 				l.Error("ECS returned the status of an unexpected task")
 				continue
@@ -125,7 +137,7 @@ func (w *waitWorker) start() {
 			if strings.Contains(aws.ToString(task.TaskDefinitionArn), "generic") && task.StopCode == ecsTypes.TaskStopCodeUserInitiated && !stoppedByEsg {
 				l.WithFields(utils.TaskStopFields(task)).Warn("Test executor was stopped in AWS during startup")
 				utils.SendToChanIfNotBlocked(req.EssentialErrCh, error(utils.DescribeTaskFailure(task)))
-				delete(w.requests, taskId)
+				w.remove(taskId)
 				continue
 			}
 			if aws.ToString(task.LastStatus) == "STOPPED" {
@@ -151,7 +163,7 @@ func (w *waitWorker) start() {
 					utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, error(utils.DescribeTaskFailure(task)))
 				}
 
-				delete(w.requests, taskId)
+				w.remove(taskId)
 				continue
 			}
 
@@ -172,7 +184,7 @@ func (w *waitWorker) start() {
 							essential = fmt.Errorf("%s. Reason: %s", essential, *container.Reason)
 						}
 						essential = &utils.ClientError{
-							Message:     "The network proxy (mitm) could not start. Check the mitmType and mitmArgs capabilities.",
+							Message:     "Network proxy (mitm) failed to start. Check the mitmType and mitmArgs capabilities.",
 							Details:     essential.Error(),
 							ClientCause: true,
 						}
@@ -186,11 +198,11 @@ func (w *waitWorker) start() {
 					utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, error(utils.DescribeTaskFailure(task)))
 				}
 
-				delete(w.requests, taskId)
+				w.remove(taskId)
 			case ecsTypes.HealthStatusHealthy:
 				utils.SendToChanIfNotBlocked(req.ResponseCh, task)
 
-				delete(w.requests, taskId)
+				w.remove(taskId)
 			}
 		}
 	}

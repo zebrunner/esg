@@ -121,7 +121,7 @@ func parseExecutorProfiles(profilesRaw string) (ExecutorProfiles, error) {
 	}
 
 	if len(profiles) == 0 {
-		return nil, fmt.Errorf("Set at least one executor profile.")
+		return nil, fmt.Errorf("At least one executor profile is required.")
 	}
 
 	return profiles, nil

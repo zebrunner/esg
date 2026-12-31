@@ -159,18 +159,18 @@ func buildImageFromCaps(caps *capabilities.Capabilities) (*images.Image, error) 
 		// delete caps.Image parsing
 		// and leave only // return images.ImageFromString(fmt.Sprintf("cypress-%s", caps.BrowserName.ToPrimitive()), caps.BrowserVersion.ToPrimitive())
 		if caps.Image.ToPrimitive() == "" {
-			return nil, fmt.Errorf("Specify a Cypress image with a repository name and tag.")
+			return nil, fmt.Errorf("Cypress image must have a repository name and tag.")
 		}
 
 		imgArr := strings.Split(caps.Image.ToPrimitive(), "/")
 		if len(imgArr) == 0 {
-			return nil, fmt.Errorf("Specify a Cypress image with a repository name and tag.")
+			return nil, fmt.Errorf("Cypress image must have a repository name and tag.")
 		}
 
 		repositoryTag := imgArr[len(imgArr)-1]
 		repositoryTagArr := strings.Split(repositoryTag, ":")
 		if len(repositoryTagArr) != 2 || repositoryTagArr[0] == "" || repositoryTagArr[1] == "" {
-			return nil, fmt.Errorf("Specify a Cypress image with a repository name and tag.")
+			return nil, fmt.Errorf("Cypress image must have a repository name and tag.")
 		}
 
 		repository, tag := repositoryTagArr[0], repositoryTagArr[1]
@@ -180,12 +180,12 @@ func buildImageFromCaps(caps *capabilities.Capabilities) (*images.Image, error) 
 		return images.ImageFromString(repository, tag)
 	case envtype.PLAYWRIGHT.String():
 		if caps.BrowserName.ToPrimitive() == "" {
-			return nil, fmt.Errorf("Set browserName for Playwright. Use chromium, chrome, edge, firefox, or webkit.")
+			return nil, fmt.Errorf("browserName is required for Playwright: chromium, chrome, edge, firefox, or webkit.")
 		}
 
 		version := playwrightVersion(caps)
 		if version == "" {
-			return nil, fmt.Errorf("Set playwrightVersion for Playwright, for example 1.58.2.")
+			return nil, fmt.Errorf("playwrightVersion is required for Playwright, for example 1.58.2.")
 		}
 
 		return images.ImageFromString("playwright", version)

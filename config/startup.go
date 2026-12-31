@@ -36,14 +36,14 @@ func (c *Config) CheckArtifactSettings() {
 
 func (c *Config) CheckCapacityProviders(available func(string) bool) {
 	if !available(c.AwsLinuxCapacityProvider) {
-		logrus.WithField("capacityProvider", c.AwsLinuxCapacityProvider).Warn("The Linux ECS capacity provider was not found in the ECS cluster, Linux browsers cannot start. Check AWS_LINUX_CAPACITY_PROVIDER")
+		logrus.WithField("capacityProvider", c.AwsLinuxCapacityProvider).Warn("Linux ECS capacity provider not found, Linux browsers cannot start. Check AWS_LINUX_CAPACITY_PROVIDER")
 	}
 	if name := c.AwsLinuxGenericCapacityProvider; name == "" {
 		logrus.WithField("capacityProvider", c.AwsLinuxCapacityProvider).Info("Test executors use the Linux ECS capacity provider because AWS_LINUX_GENERIC_CAPACITY_PROVIDER is not set")
 	} else if !available(name) {
-		logrus.WithField("capacityProvider", name).Warn("The ECS capacity provider set in AWS_LINUX_GENERIC_CAPACITY_PROVIDER was not found in the ECS cluster, test executors cannot start")
+		logrus.WithField("capacityProvider", name).Warn("Generic ECS capacity provider not found, test executors cannot start. Check AWS_LINUX_GENERIC_CAPACITY_PROVIDER")
 	}
 	if !available(c.AwsWinCapacityProvider) {
-		logrus.WithField("capacityProvider", c.AwsWinCapacityProvider).Info("The Windows ECS capacity provider was not found in the ECS cluster. This is fine if you do not use Windows browsers")
+		logrus.WithField("capacityProvider", c.AwsWinCapacityProvider).Info("Windows ECS capacity provider not found, Windows browsers are not available")
 	}
 }

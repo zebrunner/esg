@@ -40,6 +40,28 @@ type instanceWatchWorker struct {
 	requests map[string]*instanceWaitRequest
 }
 
+func (w *instanceWatchWorker) activeRequests() map[string]*instanceWaitRequest {
+	instMutex.Lock()
+	defer instMutex.Unlock()
+
+	active := make(map[string]*instanceWaitRequest, len(w.requests))
+	for taskArn, request := range w.requests {
+		if request.ctx.Err() != nil {
+			log.WithField("taskArn", taskArn).Debug("Stopped waiting for a server because startup ended")
+			delete(w.requests, taskArn)
+			continue
+		}
+		active[taskArn] = request
+	}
+	return active
+}
+
+func (w *instanceWatchWorker) remove(taskArn string) {
+	instMutex.Lock()
+	defer instMutex.Unlock()
+	delete(w.requests, taskArn)
+}
+
 func (w *instanceWatchWorker) start() {
 	svc := ecs.NewFromConfig(service.AwsCfg)
 	ec2Svc := ec2.NewFromConfig(service.AwsCfg)
@@ -58,17 +80,8 @@ func (w *instanceWatchWorker) start() {
 		}
 		ctx, cancel = context.WithTimeout(context.Background(), service.AwsCallTimeout)
 
-		for k, v := range w.requests {
-			select {
-			case <-v.ctx.Done():
-				log.WithField("taskArn", k).Debug("Stopped waiting for a server because startup ended")
-				delete(w.requests, k)
-			default:
-				continue
-			}
-		}
-
-		if len(w.requests) == 0 {
+		requests := w.activeRequests()
+		if len(requests) == 0 {
 			log.Trace("No tasks are waiting for a server")
 			continue
 		}
@@ -77,7 +90,7 @@ func (w *instanceWatchWorker) start() {
 		ciArns := make([]string, 0)
 		// ciArnTaskArnsMap - map for organazing response send from instanceWatchWorker
 		ciArnTaskArnsMap := make(map[string][]string, 0)
-		for taskArn, req := range w.requests {
+		for taskArn, req := range requests {
 			ciArn := aws.ToString(req.containerInstanceArn)
 			if ciArnTaskArnsMap[ciArn] == nil {
 				ciArnTaskArnsMap[ciArn] = make([]string, 0)
@@ -141,9 +154,9 @@ func (w *instanceWatchWorker) start() {
 						err := fmt.Errorf("EC2 instance is unhealthy (status impaired)")
 						log.WithField("taskArn", taskArn).WithError(err).Debug("Server is unhealthy, restarting the task")
 
-						req := w.requests[taskArn]
+						req := requests[taskArn]
 						utils.SendToChanIfNotBlocked(req.NonEssentialErrCh, err)
-						delete(w.requests, taskArn)
+						w.remove(taskArn)
 					}
 				}
 			}
@@ -168,9 +181,9 @@ func (w *instanceWatchWorker) start() {
 				taskArns := ciArnTaskArnsMap[ciArn]
 				for _, taskArn := range taskArns {
 					log.WithField("taskArn", taskArn).Trace("Server found for the task")
-					req := w.requests[taskArn]
+					req := requests[taskArn]
 					utils.SendToChanIfNotBlocked(req.ResponseCh, ec2Instance)
-					delete(w.requests, taskArn)
+					w.remove(taskArn)
 				}
 			}
 		}

@@ -62,15 +62,15 @@ func (i Image) GetMockCapabilities() ([]*capabilities.Capabilities, error) {
 
 func GetGenericImage(genericImg string) (*Image, error) {
 	if genericImg == "" {
-		return nil, fmt.Errorf("Set an image for the test executor.")
+		return nil, fmt.Errorf("image is required for the test executor.")
 	}
 
 	// Basic validation
 	if strings.HasSuffix(genericImg, "/") {
-		return nil, fmt.Errorf("The test executor image is invalid. Remove the trailing slash.")
+		return nil, fmt.Errorf("Invalid test executor image: remove the trailing slash.")
 	}
 	if strings.HasPrefix(genericImg, ":") {
-		return nil, fmt.Errorf("The test executor image is invalid. Add a repository name.")
+		return nil, fmt.Errorf("Invalid test executor image: repository name is missing.")
 	}
 
 	repo := genericImg
@@ -89,7 +89,7 @@ func GetGenericImage(genericImg string) (*Image, error) {
 	}
 
 	if repo == "" {
-		return nil, fmt.Errorf("The test executor image is invalid. Add a repository name.")
+		return nil, fmt.Errorf("Invalid test executor image: repository name is missing.")
 	}
 
 	return &Image{

@@ -66,7 +66,7 @@ func startSession(ctx context.Context, net *network.NetworkConfiguration, driver
 	err = json.NewDecoder(resp.Body).Decode(&reply)
 	if err != nil {
 		utils.SendToChanIfNotBlocked(sessReq.EssentialErrCh, error(&utils.ClientError{
-			Message: "The browser returned an invalid answer to the session request.",
+			Message: "Browser returned an invalid response to the session request.",
 			Cause:   fmt.Errorf("invalid WebDriver response (HTTP %d): %w", resp.StatusCode, err),
 		}))
 		return
@@ -116,14 +116,14 @@ func sessionRejectedErr(statusCode int, reply map[string]interface{}) error {
 
 	if answer == "" {
 		return &utils.ClientError{
-			Message:     "The browser rejected the session request without a reason.",
-			Details:     fmt.Sprintf("The browser rejected the session request without a reason (HTTP %d).", statusCode),
+			Message:     "Browser rejected the session request without a reason.",
+			Details:     fmt.Sprintf("Browser rejected the session request without a reason (HTTP %d).", statusCode),
 			ClientCause: true,
 		}
 	}
 	return &utils.ClientError{
-		Message:     fmt.Sprintf("The browser rejected the session request: %s.", answer),
-		Details:     fmt.Sprintf("The browser rejected the session request (HTTP %d): %s.", statusCode, answer),
+		Message:     fmt.Sprintf("Browser rejected the session request: %s.", answer),
+		Details:     fmt.Sprintf("Browser rejected the session request (HTTP %d): %s.", statusCode, answer),
 		ClientCause: true,
 	}
 }

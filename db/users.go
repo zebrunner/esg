@@ -19,11 +19,11 @@ import (
 
 var mutexDB = &sync.RWMutex{}
 
-var ErrUserDeactivated = utils.AuthApiErr("This user is deactivated. Contact your administrator.")
+var ErrUserDeactivated = utils.AuthApiErr("User is deactivated.")
 
 func userStoreErr(name string, err error) *utils.APIError {
 	log.WithError(err).WithField("user", name).Error("Failed to process user data")
-	return utils.InternalApiErr("The user could not be checked because ESG cannot reach its user database.", err)
+	return utils.InternalApiErr("ESG database is not available.", err)
 }
 
 type User struct {
@@ -48,7 +48,7 @@ func generatePassword() (string, error) {
 func CreateUser(name string) (string, *utils.APIError) {
 	dbUser, _ := GetUser(name)
 	if dbUser != nil {
-		return "", &utils.APIError{Status: http.StatusBadRequest, Message: "A user with this name already exists."}
+		return "", &utils.APIError{Status: http.StatusBadRequest, Message: "User already exists."}
 	}
 
 	pwd, err := generatePassword()
@@ -78,7 +78,7 @@ func GetUser(name string) (*User, *utils.APIError) {
 	mutexDB.Unlock()
 	if err != nil {
 		if err == pgx.ErrNoRows || err == sql.ErrNoRows {
-			return nil, utils.NotFoundApiErr(fmt.Sprintf("User %s was not found.", name))
+			return nil, utils.NotFoundApiErr(fmt.Sprintf("User %s not found.", name))
 		} else {
 			return nil, userStoreErr(name, err)
 		}
@@ -157,7 +157,7 @@ func GetWorkspace(name string) (string, error) {
 
 func CheckAuth(name, password string) *utils.APIError {
 	if name == "" || password == "" {
-		return utils.AuthApiErr("Provide a username and password.")
+		return utils.AuthApiErr("Username and password are required.")
 	}
 
 	user, apiErr := GetUser(name)
@@ -167,7 +167,7 @@ func CheckAuth(name, password string) *utils.APIError {
 
 	err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
 	if err != nil {
-		return utils.AuthApiErr("The username or password is incorrect.")
+		return utils.AuthApiErr("Wrong username or password.")
 	}
 	if !user.IsActive {
 		return ErrUserDeactivated

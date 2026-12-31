@@ -137,7 +137,7 @@ func logExecutorResult(m *mapper.Mapper, task *ecsTypes.Task) {
 		if *container.ExitCode == 0 {
 			l.Info("Test executor finished successfully")
 		} else {
-			l.WithFields(utils.TaskStopFields(task)).Warn("Test executor finished with an error, tests failed or the launch command did not complete")
+			l.WithFields(utils.TaskStopFields(task)).Warn("Test executor finished with an error")
 		}
 		return
 	}
@@ -153,13 +153,26 @@ func abortExecutorLaunch(m mapper.Mapper, message string) {
 		return
 	}
 
-	go zebrunner.AbortLaunch(m.RouterUUID, m.Workspace, launchUUID, utils.WithReference(message, m.RouterUUID))
+	zebrunner.QueueAbortLaunch(m.RouterUUID, m.Workspace, launchUUID, utils.WithReference(message, m.RouterUUID))
+}
+
+func closeCrashedSession(m mapper.Mapper) {
+	if m.SessionID == "" {
+		return
+	}
+	if err := cachemaps.RemoveFromSet(cachemaps.SESSION, m.RouterUUID); err != nil {
+		m.LogEntry().WithError(err).Warn("Failed to remove the crashed session from the active sessions")
+	}
+	if err := mapper.ExpireChildren(m.Children, 5*time.Minute); err != nil {
+		m.LogEntry().WithError(err).Warn("Failed to expire child session ids")
+	}
 }
 
 func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	timer := utils.CreateTimer(10 * time.Minute)
+	unhealthyTasks := make(map[string]bool)
 
 	for {
 		select {
@@ -202,6 +215,8 @@ func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 				}
 			}
 
+			previousUnhealthy := unhealthyTasks
+			unhealthyTasks = make(map[string]bool)
 			for _, task := range tasks {
 				taskId := strings.Split(aws.ToString(task.TaskArn), "/")[2]
 				l := log.WithField(config.TaskIdKey, taskId)
@@ -220,6 +235,9 @@ func stopUnhealthyTasks(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 
 					l = mapperEntity.LogEntry()
 					if task.HealthStatus == ecsTypes.HealthStatusUnhealthy {
+						unhealthyTasks[taskId] = true
+					}
+					if unhealthyTasks[taskId] && previousUnhealthy[taskId] {
 						l.Warn("Stopping task after a failed health check")
 						err := service.StopTask(ctx, mapperEntity, mapper.TaskUnhealthy)
 						if err != nil {
@@ -255,7 +273,6 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 	defer wg.Done()
 
 	timer := utils.CreateTimer(1 * time.Minute)
-	unexpectedStops := make(map[string]bool)
 
 	for {
 		select {
@@ -303,8 +320,6 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 			// analyze tasks response
 			tasksCacheToUpdate := make(map[string]mapper.Mapper)
 			tasksToTrack := make(map[*mapper.Mapper]*ecsTypes.Task)
-			previousStops := unexpectedStops
-			unexpectedStops = make(map[string]bool)
 			for i := range tasks {
 				task := &tasks[i]
 				taskId := strings.Split(aws.ToString(task.TaskArn), "/")[2]
@@ -334,7 +349,7 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 						cachedTask.StopReason = mapper.TaskFinished
 					} else if cachedTask.Status != mapper.Active || task.StoppedAt == nil || time.Since(*task.StoppedAt) <= 2*time.Minute {
 						continue
-					} else if isTestExecutor(cachedTask) {
+					} else {
 						current, err := mapper.Find(cachedTask.RouterUUID)
 						if err != nil || current.Status != mapper.Active {
 							continue
@@ -343,13 +358,11 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 						cachedTask.Status = mapper.Stopped
 						cachedTask.StopReason = mapper.TaskCrashed
 						cachedTask.StopDetails = crashMessage(task)
-						cachedTask.LogEntry().WithFields(utils.TaskStopFields(task)).Error("Test executor stopped unexpectedly")
-					} else {
-						unexpectedStops[taskId] = true
-						if !previousStops[taskId] {
-							cachedTask.LogEntry().WithFields(utils.TaskStopFields(task)).Error("Task stopped unexpectedly while its session was active")
+						message := "Task stopped unexpectedly while its session was active"
+						if isTestExecutor(cachedTask) {
+							message = "Test executor stopped unexpectedly"
 						}
-						continue
+						cachedTask.LogEntry().WithFields(utils.TaskStopFields(task)).Error(message)
 					}
 				}
 
@@ -374,14 +387,15 @@ func trackResourceUsage(ctx context.Context, svc *ecs.Client, wg *sync.WaitGroup
 					}
 					if cachedTask.StopReason == mapper.TaskCrashed {
 						abortExecutorLaunch(*cachedTask, cachedTask.StopMessage())
+						closeCrashedSession(*cachedTask)
 					}
 				}
 				for cachedTask, task := range tasksToTrack {
-					// Don't track Unhealthy/StartupFailure/Lost/Crashed tasks
+					// Don't track Unhealthy/StartupFailure/Lost tasks and crashed test executors
 					if cachedTask.StopReason == mapper.TaskStartupFailure ||
 						cachedTask.StopReason == mapper.TaskUnhealthy ||
 						cachedTask.StopReason == mapper.TaskLost ||
-						cachedTask.StopReason == mapper.TaskCrashed {
+						(cachedTask.StopReason == mapper.TaskCrashed && isTestExecutor(*cachedTask)) {
 						l := cachedTask.LogEntry()
 						if !config.Conf.SingleTenant {
 							l = l.WithField("workspace", cachedTask.Workspace)
@@ -526,6 +540,9 @@ func main() {
 
 	wg.Add(1)
 	go trackResourceUsage(workerCtx, svc, &wg)
+
+	wg.Add(1)
+	go zebrunner.SendDeliveries(workerCtx, &wg)
 
 	log.Info("Service started")
 
