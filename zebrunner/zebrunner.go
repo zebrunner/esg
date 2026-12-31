@@ -26,7 +26,7 @@ const (
 	// TODO: delete as only all on-prem tenants will be upgraded
 	OLD_ABORT_API_PATH = "/api/reporting/api/project-test-runs/abort"
 
-	ExecutorFinishedMessage = "Test executor finished, but the launch was still in progress. Check the executor log."
+	ExecutorFinishedMessage = "Test executor finished without closing the launch. Check the executor log."
 )
 
 func responseText(resp *http.Response) string {
